@@ -1,0 +1,4 @@
+pipeline:
+  source_table: main.sales.orders
+  column: amount
+  target_table: main.analytics.orders_daily

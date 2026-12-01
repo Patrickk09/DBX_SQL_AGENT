@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dbx-sql-agent"
+version = "1.2.0"
+description = "Databricks SQL impact analyzer and safe schema-change planner"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Patrickk09" }]
+keywords = ["databricks", "sql", "impact-analysis", "schema-change", "unity-catalog"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "License :: OSI Approved :: MIT License",
+    "Topic :: Database",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+# Optional: YAML config files for external callers. The tool itself scans YAML
+# without PyYAML.
+yaml = ["PyYAML>=6"]
+
+[project.scripts]
+dbx-sql-agent = "sql_impact_analyzer:main"
+# Convenience alias.
+sql-impact-analyzer = "sql_impact_analyzer:main"
+
+[tool.setuptools]
+py-modules = ["sql_impact_analyzer"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
