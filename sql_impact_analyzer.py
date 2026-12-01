@@ -9,7 +9,7 @@ What it does
 1. Scans a repository (Repos / Workspace / local / DBFS mount) for references to
    a table and, optionally, one of its columns.
 2. Produces a line-level impact report (path, line, before/after, confidence)
-   plus unified diffs and an HTML report.
+   plus unified diffs, Markdown, JSON, and a CSV line-impact table.
 3. Applies safe code changes for table / column renames (dry-run by default).
 4. Generates runnable SQL scripts for a live table migration:
    preflight, backup (DEEP CLONE), in-place ALTER, rebuild fallback,
@@ -62,9 +62,10 @@ import dataclasses
 import datetime as _dt
 import difflib
 import fnmatch
+import functools
 import hashlib
-import html
 import json
+import keyword
 import os
 import re
 import shutil
@@ -75,7 +76,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -356,6 +357,9 @@ class ImpactMatch:
     def to_dict(self) -> Dict[str, Any]:
         data = dataclasses.asdict(self)
         data["location"] = self.location
+        data["file_path"] = self.path
+        data["file_name"] = os.path.basename(self.path)
+        data["line_number"] = self.line
         return data
 
 
@@ -431,6 +435,42 @@ class ImpactReport:
     applied_matches: int = 0
     remaining_matches: int = 0
 
+    def impact_rows(self) -> List[Dict[str, Any]]:
+        """One row per original source line; identical previews in both modes."""
+        grouped: Dict[Tuple[str, int, int], List[ImpactMatch]] = defaultdict(list)
+        for match in self.matches:
+            grouped[(match.path, match.unit_index, match.line)].append(match)
+        errors = {fc.loaded.path: fc.error for fc in self.file_changes if fc.error}
+        rows = []
+        for _, matches in sorted(grouped.items()):
+            first = matches[0]
+            automatic = [m for m in matches if m.auto_fixable]
+            applied = any(m.applied for m in matches)
+            manual = any(not m.auto_fixable for m in matches)
+            status = "manual_review"
+            if automatic:
+                status = "applied" if applied else "planned"
+                if self.apply and not applied:
+                    status = "not_applied"
+                if manual:
+                    status += "_with_manual_review"
+            rows.append({
+                "file_path": first.path,
+                "file_name": os.path.basename(first.path),
+                "before": first.before,
+                "after": first.after if first.after is not None else first.before,
+                "line_number": first.line,
+                "cell": first.unit_id or "",
+                "table": self.table,
+                "status": status,
+                "applied": applied,
+                "manual_review": manual,
+                "note": " ".join(dict.fromkeys(
+                    [m.note for m in matches if m.note] + ([errors[first.path]] if first.path in errors else [])
+                )),
+            })
+        return rows
+
     def summary(self) -> Dict[str, Any]:
         auto = sum(1 for m in self.matches if m.auto_fixable)
         manual = len(self.matches) - auto
@@ -469,6 +509,7 @@ class ImpactReport:
             "metadata": self.metadata.to_dict() if self.metadata else None,
             "lineage": self.lineage,
             "matches": [m.to_dict() for m in self.matches],
+            "impact_rows": self.impact_rows(),
             "warnings": [w.to_dict() for w in self.warnings],
             "files": [
                 {
@@ -549,14 +590,14 @@ def unquote_identifier(name: str) -> str:
         s = s[1:-1]
         if s and s[0] in ("`", '"'):
             s = s.replace(s[0] * 2, s[0])
-    if len(s) >= 2 and s[0] == "{" and s[-1] == "}":
-        s = s[1:-1].strip()
     return s
 
 
 def _is_template_part(part: str) -> bool:
-    s = str(part).strip()
-    return len(s) >= 2 and s[0] == "{" and s[-1] == "}"
+    s = unquote_identifier(part)
+    return bool(re.fullmatch(
+        r"(?:\{[A-Za-z_]\w*\}|\$\{[A-Za-z_]\w*\}|\{\{\s*[A-Za-z_]\w*\s*\}\})", s
+    ))
 
 
 def quote_identifier(name: str) -> str:
@@ -580,16 +621,17 @@ def suffix_match(ref_parts: Sequence[str], target_parts: Sequence[str]) -> bool:
     catalog/schema value. The table name itself must still match. This does
     not resolve job parameters; `target_parts` must contain real values.
     """
-    if not ref_parts or len(ref_parts) > len(target_parts):
+    if not ref_parts or not target_parts:
         return False
-    ref = [unquote_identifier(p).lower() for p in ref_parts]
-    target = [unquote_identifier(p).lower() for p in target_parts]
-    offset = len(target) - len(ref)
+    count = min(len(ref_parts), len(target_parts))
+    ref_raw = list(ref_parts[-count:])
+    ref = [unquote_identifier(p).lower() for p in ref_raw]
+    target = [unquote_identifier(p).lower() for p in target_parts[-count:]]
     for index, part in enumerate(ref):
         # Only allow template wildcards for catalog/schema, not the table name.
-        if index < len(ref) - 1 and _is_template_part(ref_parts[index]):
+        if index < len(ref) - 1 and _is_template_part(ref_raw[index]):
             continue
-        if part != target[offset + index]:
+        if part != target[index]:
             return False
     return True
 
@@ -1479,7 +1521,10 @@ LIMIT 50;""".format(name, lookback_days, sql_string("%" + name.lower() + "%")),
 # Scanner: table references
 # ---------------------------------------------------------------------------
 
-_QPART = r"(?:`[^`\n]+`|\{[A-Za-z_][A-Za-z0-9_$]*\}|[A-Za-z_][A-Za-z0-9_$]*)"
+_QPART = (
+    r"(?:`[^`\n]+`|\{\{\s*[A-Za-z_]\w*\s*\}\}|\$?\{[A-Za-z_]\w*\}"
+    r"|[A-Za-z_][A-Za-z0-9_$]*)"
+)
 QNAME_RE = re.compile(
     r"(?<![\w$`])"
     + _QPART
@@ -1864,7 +1909,12 @@ def _table_replacement(
     ref_text: str, ref_parts: Sequence[str], new_parts: Sequence[str]
 ) -> str:
     if len(ref_parts) > len(new_parts):
-        use_parts = list(new_parts)
+        if len(new_parts) == 1:
+            name = new_parts[0]
+            if not SIMPLE_IDENT_RE.fullmatch(name) or ref_text.rstrip().endswith("`"):
+                name = quote_identifier(name)
+            return _qualified_prefix(ref_text) + name
+        use_parts = list(ref_parts[:len(ref_parts) - len(new_parts)]) + list(new_parts)
     else:
         use_parts = list(new_parts[-len(ref_parts):])
 
@@ -1925,37 +1975,39 @@ def _cte_names(text: str) -> set:
     return names
 
 
+@functools.lru_cache(maxsize=16)
+def _sql_mask(text: str, mask_literals: bool = True) -> str:
+    """Hide data literals/comments, keeping offsets, identifiers and newlines."""
+    chars = list(text)
+    pattern = re.compile(r"--[^\n]*|/\*[\s\S]*?\*/|'(?:''|\\.|[^'\\])*'|`(?:``|[^`])*`")
+    for match in pattern.finditer(text):
+        if match.group().startswith("`") or (not mask_literals and match.group().startswith("'")):
+            continue
+        for i in range(match.start(), match.end()):
+            if chars[i] not in "\r\n":
+                chars[i] = " "
+    masked = "".join(chars)
+    return re.sub(
+        r"(?m)^[ \t]*(?:#\s*MAGIC[ \t]*(?:%sql\b)?|%sql\b)",
+        lambda m: " " * len(m.group()), masked,
+    )
+
+
 def _statement_bounds(text: str, pos: int) -> Tuple[int, int]:
-    start = text.rfind(";", 0, pos) + 1
-    end = text.find(";", pos)
+    mask = _sql_mask(text)
+    start = mask.rfind(";", 0, pos) + 1
+    end = mask.find(";", pos)
     if end == -1:
         end = len(text)
     return start, end
 
 
 def _column_prefix(text: str, start: int) -> Optional[str]:
-    i = start - 1
-    while i >= 0 and text[i] in " \t":
-        i -= 1
-    if i < 0 or text[i] != ".":
-        return None
-    i -= 1
-    while i >= 0 and text[i] in " \t":
-        i -= 1
-    if i < 0:
-        return None
-    if text[i] == "`":
-        end = i
-        i -= 1
-        while i >= 0 and text[i] != "`":
-            i -= 1
-        if i < 0:
-            return None
-        return text[i + 1:end]
-    end = i
-    while i >= 0 and (text[i].isalnum() or text[i] in "_$"):
-        i -= 1
-    return text[i + 1:end + 1] or None
+    match = re.search(
+        r"(" + _QPART + r"(?:\s*\.\s*" + _QPART + r"){0,2})\s*\.\s*$",
+        text[:start],
+    )
+    return ".".join(split_qualified_name(match.group(1))) if match else None
 
 
 def _alias_after_table(text: str, end: int) -> Optional[str]:
@@ -1997,66 +2049,215 @@ def _target_aliases_in_statement(
             continue
         if not suffix_match(ref_parts, target.parts):
             continue
+        aliases.add(".".join(ref_parts).lower())
         alias = _alias_after_table(statement, ref_end)
         if alias:
             aliases.add(alias.lower())
     return aliases
 
 
-def _statement_ref_count(text: str, start: int, end: int) -> int:
-    statement = text[start:end]
-    raw_refs = _from_join_refs(statement, "sql") + _direct_table_refs(statement, "sql")
-    spans = set()
-    for ref_start, ref_end, _ in raw_refs:
-        spans.add((ref_start, ref_end))
-    return len(spans)
+def _sql_column_owner(
+    text: str, pos: int, column: str, target: TableTarget
+) -> Tuple[str, str]:
+    """Resolve common SQL column roles without treating a write target as a source.
 
-
-def _insert_target_list_spans(text: str, start: int, end: int) -> List[Tuple[int, int]]:
-    statement = text[start:end]
-    spans: List[Tuple[int, int]] = []
-    for match in re.finditer(r"(?is)\bINSERT\s+(?:INTO|OVERWRITE)\s+(?:TABLE\s+)?", statement):
-        i = _skip_sql_space_and_comments(statement, match.end(), len(statement))
-        qname = QNAME_RE.match(statement, i)
-        if not qname:
-            continue
-        i = _skip_sql_space_and_comments(statement, qname.end(), len(statement))
-        if i < len(statement) and statement[i] == "(":
-            close = _skip_balanced(statement, i)
-            spans.append((start + i, start + close))
-    # MERGE ... WHEN NOT MATCHED THEN INSERT (col, ...): the column list belongs to target.
-    for match in re.finditer(r"(?is)\bINSERT\s*(?=\()", statement):
-        i = _skip_sql_space_and_comments(statement, match.end(), len(statement))
-        if i < len(statement) and statement[i] == "(":
-            close = _skip_balanced(statement, i)
-            spans.append((start + i, start + close))
-    return spans
-
-
-READ_BINDING_RE = re.compile(
-    r"(?im)^[ \t]*([A-Za-z_]\w*)[ \t]*=[ \t]*(?:\([ \t]*\n?[ \t]*)?"
-    r"(?:spark\s*\.\s*(?:read|readStream)?\s*\.?\s*(?:table|sql)"
-    r"|dlt\s*\.\s*(?:read|read_stream)"
-    r"|DeltaTable\s*\.\s*forName)\s*\("
-)
-
-
-def _target_bound_variables(text: str, target: TableTarget) -> set:
-    """Find Python/Scala variables assigned from the target table.
-
-    Used to keep notebook cells that never mention the table but operate on a
-    DataFrame created from it. This is deliberately limited to read-style APIs;
-    a write target does not make the DataFrame's columns target columns.
+    Return target / other / unknown / alias. Query-block boundaries prevent
+    aliases in nested SELECTs from leaking into their parent/sibling queries.
     """
-    names = set()
-    for match in READ_BINDING_RE.finditer(text):
-        open_paren = match.end() - 1
-        close_paren = _skip_balanced(text, open_paren)
-        call_text = text[match.start():close_paren]
-        probe = FileUnit(index=0, unit_id=None, text=call_text, language="python")
-        if scan_table_refs(probe, target):
-            names.add(match.group(1))
-    return names
+    mask = _sql_mask(text)
+    refs = sorted(set(_from_join_refs(mask, "sql")), key=lambda r: r[0])
+    writes = list(re.finditer(
+        r"(?i)\b(?:INSERT\s+(?:INTO|OVERWRITE)\s+(?:TABLE\s+)?|MERGE\s+INTO\s+"
+        r"|UPDATE\s+(?!SET\b)|DELETE\s+FROM\s+|(?:CREATE|ALTER)\s+TABLE\s+)"
+        r"(" + _QPART + r"(?:\s*\.\s*" + _QPART + r"){0,2})", mask
+    ))
+
+    def is_target(raw: str) -> bool:
+        try:
+            return suffix_match(split_qualified_name(raw), target.parts)
+        except ValueError:
+            return False
+
+    cte_names = _cte_names(mask)
+    passthrough: set = set()
+
+    def relation_is_target(raw: str) -> bool:
+        parts = split_qualified_name(raw)
+        if len(parts) == 1 and parts[0].lower() in cte_names:
+            return parts[0].lower() in passthrough
+        return is_target(raw)
+
+    def transparent(query: str) -> bool:
+        """Only a single-source, unaliased column/* can carry its renamed name."""
+        select = re.match(r"(?i)\s*SELECT\s+(?:DISTINCT\s+)?", query)
+        if not select:
+            return False
+        sources = [r for r in _from_join_refs(query, "sql") if _paren_depth(query, r[0]) == 0]
+        if len(sources) != 1 or not relation_is_target(sources[0][2]):
+            return False
+        if re.search(r"(?i)\b(?:UNION|INTERSECT|EXCEPT)\b|\b(?:FROM|JOIN)\s*\(", query):
+            return False
+        from_token = next((m for m in FROM_JOIN_RE.finditer(query)
+                           if _paren_depth(query, m.start()) == 0), None)
+        if not from_token:
+            return False
+        projection = query[select.end():from_token.start()]
+        if re.search(r"(?i)\bAS\s+`?" + re.escape(column) + r"`?(?![\w$])", projection):
+            return False
+        boundaries = [-1] + [i for i, c in enumerate(projection)
+                             if c == "," and _paren_depth(projection, i) == 0] + [len(projection)]
+        for a, b in zip(boundaries, boundaries[1:]):
+            term = projection[a + 1:b].strip()
+            if term == "*" or re.fullmatch(_QPART + r"\s*\.\s*\*", term):
+                return True
+            if QNAME_RE.fullmatch(term) and split_qualified_name(term)[-1].lower() == column.lower():
+                return True
+        return False
+
+    declarations = list(re.finditer(r"(?i)(`?[A-Za-z_]\w*`?)\s+AS\s*\(", mask))
+    declared_names = [unquote_identifier(m.group(1)).lower() for m in declarations]
+    shadowed = {name for name in declared_names if declared_names.count(name) > 1}
+    for cte in declarations:
+        name = unquote_identifier(cte.group(1)).lower()
+        if name not in cte_names or name in shadowed:
+            continue
+        opening = cte.end() - 1
+        closing = _skip_balanced(mask, opening)
+        if transparent(mask[opening + 1:closing - 1]):
+            passthrough.add(name)
+
+    # Target-side INSERT lists and UPDATE assignment LHS belong to the sink.
+    for write in writes:
+        if _paren_depth(mask, write.start()) != 0:
+            continue
+        owner = "target" if is_target(write.group(1)) else "other"
+        i = _skip_sql_space_and_comments(mask, write.end(), len(mask))
+        if i < len(mask) and mask[i] == "(" and i < pos < _skip_balanced(mask, i):
+            return owner, "Explicit write-target column list."
+        if mask[write.start():write.start() + 5].upper() == "MERGE":
+            for insert in re.finditer(r"(?i)\bINSERT\s*\(", mask[write.end():]):
+                opening = write.end() + insert.end() - 1
+                if opening < pos < _skip_balanced(mask, opening):
+                    return owner, "MERGE target INSERT column list."
+        before = mask[write.end():pos]
+        token_end = pos + len(column) + (2 if mask[pos:pos + 1] == "`" else 0)
+        if (
+            _paren_depth(mask, pos) == 0
+            and re.search(r"(?i)(?:\bSET|,)\s*(?:" + _QPART + r"\s*\.\s*)?$", before)
+            and re.match(r"\s*=", mask[token_end:])
+        ):
+            return owner, "UPDATE/MERGE assignment target."
+
+    # Find the nearest SELECT block, not a neighbouring INSERT/CTE/UNION block.
+    blocks = []
+    for select in re.finditer(r"(?i)\bSELECT\b", mask):
+        depth = _paren_depth(mask, select.start())
+        end = len(mask)
+        for boundary in re.finditer(r"\)|\b(?:UNION|EXCEPT|INTERSECT)\b", mask[select.end():], re.I):
+            p = select.end() + boundary.start()
+            d = _paren_depth(mask, p)
+            if (boundary.group() == ")" and d == depth) or (
+                boundary.group() != ")" and d == depth
+            ):
+                end = p
+                break
+        if select.start() <= pos < end:
+            blocks.append((depth, select.start(), end))
+    block = max(blocks, default=None, key=lambda b: (b[0], b[1]))
+    if block:
+        depth, begin, end = block
+        block_refs = [r for r in refs if begin <= r[0] < end and _paren_depth(mask, r[0]) == depth]
+        derived_targets = set()
+        for derived in re.finditer(r"(?i)\b(?:FROM|JOIN)\s*\(", mask[begin:end]):
+            opening = begin + derived.end() - 1
+            if _paren_depth(mask, opening) != depth:
+                continue
+            closing = _skip_balanced(mask, opening)
+            alias = _alias_after_table(mask, closing) or "_derived"
+            block_refs.append((opening, closing, alias))
+            if transparent(mask[opening + 1:closing - 1]):
+                derived_targets.add(opening)
+
+        def source_is_target(ref: Tuple[int, int, str]) -> bool:
+            return ref[0] in derived_targets or relation_is_target(ref[2])
+
+        if re.search(r"(?i)\bAS\s*$", mask[begin:pos]):
+            return "alias", "Output aliases are kept stable."
+        prefix = _column_prefix(mask, pos)
+        select_end = begin + len("SELECT")
+        distinct = re.match(r"(?i)\s*(?:DISTINCT|ALL)\b", mask[select_end:])
+        if distinct:
+            select_end += distinct.end()
+        from_pos = next((m.start() for m in FROM_JOIN_RE.finditer(mask, select_end, end)
+                         if _paren_depth(mask, m.start()) == depth), end)
+
+        def implicit_alias_at(p: int) -> bool:
+            if p >= from_pos or _paren_depth(mask, p) != depth or _column_prefix(mask, p):
+                return False
+            token_end = p + len(column) + (2 if mask[p:p + 1] == "`" else 0)
+            if not re.match(r"\s*(?:,|\bFROM\b|$)", mask[token_end:from_pos + 4], re.I):
+                return False
+            term_start = select_end
+            point = mask.rfind(",", select_end, p)
+            while point >= select_end:
+                if _paren_depth(mask, point) == depth:
+                    term_start = point + 1
+                    break
+                point = mask.rfind(",", select_end, point)
+            expr = _sql_mask(text, False)[term_start:p].strip()
+            return bool(expr and not re.search(
+                r"(?i)[+\-*/%=<>.,(]$|\b(?:THEN|ELSE|WHEN|AND|OR|NOT)\s*$", expr
+            ))
+
+        if implicit_alias_at(pos):
+            return "alias", "Implicit output aliases are kept stable."
+        # Explicit SELECT aliases can be used in ORDER BY/GROUP BY, independently
+        # of the physical column's new name.
+        alias_re = re.compile(r"(?i)\bAS\s+`?" + re.escape(column) + r"`?(?![\w$])")
+        if not prefix and re.search(r"(?i)\b(?:ORDER|GROUP)\s+BY\b", mask[begin:pos]):
+            aliases = [m for m in alias_re.finditer(mask, begin, from_pos)
+                       if _paren_depth(mask, m.start()) == depth]
+            aliases += [m for m in _column_pattern(column).finditer(mask, select_end, from_pos)
+                        if implicit_alias_at(m.start())]
+            if aliases:
+                return "alias", "Reference uses a preserved output alias."
+        if prefix:
+            matching = []
+            for ref in block_refs:
+                _, ref_end, raw = ref
+                parts = split_qualified_name(raw)
+                alias = _alias_after_table(mask, ref_end)
+                names = {".".join(parts[-n:]).lower() for n in range(1, len(parts) + 1)}
+                if alias:
+                    names.add(alias.lower())
+                if prefix.lower() in names:
+                    matching.append(ref)
+            if len(matching) == 1:
+                return ("target" if source_is_target(matching[0]) else "other"), "Resolved SELECT source alias."
+            return "unknown", "Qualified source is not resolved in this query block."
+        if len(block_refs) == 1:
+            return ("target" if source_is_target(block_refs[0]) else "other"), "Resolved the sole SELECT source."
+        return "unknown", "Unqualified column in a multi-table or derived query block."
+
+    prefix = _column_prefix(mask, pos)
+    if prefix:
+        matching = []
+        for _, ref_end, raw in set(refs + _direct_table_refs(mask, "sql")):
+            parts = split_qualified_name(raw)
+            if len(parts) == 1 and parts[0].lower() in SQL_KEYWORDS:
+                continue
+            names = {".".join(parts[-n:]).lower() for n in range(1, len(parts) + 1)}
+            alias = _alias_after_table(mask, ref_end)
+            if alias:
+                names.add(alias.lower())
+            if prefix.lower() in names:
+                matching.append(relation_is_target(raw))
+        if matching and all(matching):
+            return "target", "Resolved target alias."
+        return "other", "Qualified by {0}, which is not a target-table alias.".format(prefix)
+    if writes and (not refs or all(is_target(r[2]) for r in refs)):
+        return ("target" if is_target(writes[0].group(1)) else "other"), "Single-table DML/DDL."
+    return "unknown", "Unqualified column in a multi-table statement; source is unresolved."
 
 
 def _short_ref_policy(
@@ -2066,6 +2267,15 @@ def _short_ref_policy(
     target_len = len(target_parts)
     if strict and match_len < target_len:
         return "low", False, "Short reference; strict mode requires a fully qualified name."
+    if any(_is_template_part(p) for p in ref_parts[:-1]):
+        return (
+            "medium", not strict,
+            "Matched the literal table name under runtime catalog/schema parameters; "
+            "parameter values are not inferred. Template prefixes are preserved."
+            + (" Strict mode requires resolved qualifiers." if strict else ""),
+        )
+    if match_len > target_len:
+        return "medium", not strict, "Table-name-only scope: matching this table name across qualifiers."
     if match_len == target_len:
         return "high", True, ""
     if match_len >= 2:
@@ -2078,6 +2288,32 @@ def _short_ref_policy(
     )
 
 
+def _short_ref_in_context(
+    text: str, start: int, ref_parts: Sequence[str], target: TableTarget, strict: bool
+) -> Optional[Tuple[str, bool, str]]:
+    if strict or len(ref_parts) != 1 or len(target.parts) < 2:
+        return None
+    catalog, schema = None, None
+    for match in re.finditer(
+        r"(?im)(?:^|;)\s*USE\s+(?:(CATALOG|SCHEMA|DATABASE)\s+)?"
+        r"(" + _QPART + r"(?:\s*\.\s*" + _QPART + r")?)",
+        _sql_mask(text[:start]),
+    ):
+        kind, raw = match.group(1), match.group(2)
+        parts = split_qualified_name(raw)
+        if kind and kind.upper() == "CATALOG":
+            catalog, schema = parts[-1], None
+        else:
+            schema = parts[-1]
+            if len(parts) == 2:
+                catalog = parts[0]
+    if schema and schema.lower() == (target.schema or "").lower():
+        if target.catalog and (catalog or "").lower() != target.catalog.lower():
+            return None
+        return "high", True, "Resolved short table reference using explicit USE catalog/schema context."
+    return None
+
+
 def scan_table_refs(
     unit: FileUnit,
     target: TableTarget,
@@ -2088,9 +2324,26 @@ def scan_table_refs(
     text = unit.text
     cte_names = _cte_names(text) if language in ("sql", "python", "scala", "r") else set()
     candidates: List[Dict[str, Any]] = []
+    regions = _sql_regions(text, language) if language in ("python", "scala", "r") else []
+    for begin, end in regions:
+        for candidate in scan_table_refs(
+            FileUnit(0, None, text[begin:end], "sql"), target, strict_short_names
+        ):
+            candidate = dict(candidate)
+            candidate["start"] += begin
+            candidate["end"] += begin
+            candidates.append(candidate)
     if language in ("sql", "python", "scala", "r"):
-        raw_refs = _from_join_refs(text, language) + _direct_table_refs(text, language)
+        source = _sql_mask(text) if language == "sql" else text
+        raw_refs = _from_join_refs(source, language) + _direct_table_refs(source, language)
+        if language == "sql":
+            raw_refs += [
+                r for r in _from_join_refs(text, language) + _direct_table_refs(text, language)
+                if _in_sql_comment(text, r[0])
+            ]
         for start, end, raw in raw_refs:
+            if _in_regions(regions, start):
+                continue
             try:
                 ref_parts = split_qualified_name(raw)
             except ValueError:
@@ -2108,6 +2361,9 @@ def scan_table_refs(
             confidence, auto, note = _short_ref_policy(
                 ref_parts, target.parts, strict_short_names
             )
+            resolved = _short_ref_in_context(text, start, ref_parts, target, strict_short_names)
+            if resolved:
+                confidence, auto, note = resolved
             if language == "sql" and _in_sql_comment(text, start):
                 auto = False
                 confidence = "medium" if confidence == "high" else confidence
@@ -2127,6 +2383,8 @@ def scan_table_refs(
 
     for pattern in API_TABLE_PATTERNS:
         for match in pattern.finditer(text):
+            if _in_regions(regions, match.start()):
+                continue
             raw = match.group("name")
             try:
                 ref_parts = split_qualified_name(raw)
@@ -2178,7 +2436,7 @@ def scan_table_refs(
         spans = _string_spans(text)
         for start, end, body_start, body_end, quote in spans:
             raw = text[body_start:body_end].strip()
-            if not raw or any(c in raw for c in "{}*$"):
+            if not raw or QNAME_RE.fullmatch(raw) is None:
                 continue
             try:
                 ref_parts = split_qualified_name(raw)
@@ -2260,9 +2518,11 @@ def _sql_regions(text: str, language: str) -> List[Tuple[int, int]]:
         body = text[body_start:body_end]
         if _looks_like_sql(body):
             regions.append((body_start, body_end))
-    for match in re.finditer(r"(?m)^[ \t]*#\s*MAGIC\b[^\n]*$", text):
-        if _looks_like_sql(match.group(0)):
-            regions.append((match.start(), match.end()))
+    # Include the entire exported SQL cell, including column-only MAGIC lines.
+    for match in re.finditer(
+        r"(?m)^[ \t]*#\s*MAGIC\s+%sql\b[^\n]*(?:\n[ \t]*#\s*MAGIC\b[^\n]*)*", text
+    ):
+        regions.append((match.start(), match.end()))
     regions.sort()
     return regions
 
@@ -2297,94 +2557,283 @@ def _column_replacement(matched: str, new_column: str) -> str:
     return quote_identifier(new_column)
 
 
-def _ast_node_span(text: str, node: Any) -> Optional[Tuple[int, int]]:
+def _python_node_span(text: str, node: Any) -> Tuple[int, int]:
+    """AST columns are UTF-8 byte offsets, not character offsets."""
     lines = text.splitlines(keepends=True)
-    start_line = getattr(node, "lineno", None)
-    end_line = getattr(node, "end_lineno", None)
-    if start_line is None:
-        return (0, len(text))
-    if end_line is None:
-        end_line = start_line
-    start = sum(len(line) for line in lines[: max(0, start_line - 1)])
-    end = sum(len(line) for line in lines[: max(0, end_line)])
-    return (min(start, len(text)), min(end, len(text)))
+
+    def offset(line: int, col: int) -> int:
+        prefix = sum(len(s) for s in lines[:line - 1])
+        current = lines[line - 1] if 0 < line <= len(lines) else ""
+        return prefix + len(current.encode("utf-8")[:col].decode("utf-8", errors="ignore"))
+
+    return (
+        offset(node.lineno, node.col_offset),
+        offset(node.end_lineno, node.end_col_offset),
+    )
 
 
-def _python_statement_span(text: str, pos: int) -> Optional[Tuple[int, int]]:
-    try:
-        tree = ast.parse(text)
-    except Exception:
-        line_start = text.rfind("\n", 0, pos) + 1
-        line_end = text.find("\n", pos)
-        if line_end == -1:
-            line_end = len(text)
-        return (line_start, line_end)
-    best: Optional[Tuple[int, int]] = None
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.stmt):
-            continue
-        span = _ast_node_span(text, node)
-        if span and span[0] <= pos < span[1]:
-            if best is None or (span[1] - span[0]) < (best[1] - best[0]):
-                best = span
-    return best
+class _PythonReferences:
+    """Sequential, scope-aware DataFrame provenance. Never executes scanned code."""
 
+    _preserving = {
+        "select", "selectExpr", "filter", "where", "groupBy", "agg", "orderBy",
+        "sort", "drop", "dropDuplicates", "distinct", "withColumn", "alias",
+        "cache", "persist", "unpersist", "repartition", "coalesce", "limit",
+        "withColumnRenamed", "toDF",
+    }
+    _selectors = {
+        "select", "selectExpr", "filter", "where", "groupBy", "agg", "orderBy",
+        "sort", "drop", "dropDuplicates", "repartition", "withColumn",
+        "withColumnRenamed", "partitionBy",
+    }
 
-def _python_scope_span(text: str, pos: int) -> Optional[Tuple[int, int]]:
-    try:
-        tree = ast.parse(text)
-    except Exception:
+    def __init__(self, target: TableTarget, previous: Any = None, strict: bool = False):
+        self.target = target
+        self.strict = strict
+        self.frames = dict(previous.frames) if previous else {}
+        self.constants = dict(previous.constants) if previous else {}
+        self.spans: List[Tuple[int, int]] = []
+        self.ignored: List[Tuple[int, int]] = []
+        self.has_target_input = False
+        self.text = ""
+
+    def owns(self, pos: int) -> bool:
+        return any(s <= pos < e for s, e in self.spans)
+
+    def ignores(self, pos: int) -> bool:
+        return not self.owns(pos) and any(s <= pos < e for s, e in self.ignored)
+
+    @staticmethod
+    def dotted(node: Any) -> str:
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute):
+            return _PythonReferences.dotted(node.value) + "." + node.attr
+        if isinstance(node, ast.Call):
+            return _PythonReferences.dotted(node.func)
+        return ""
+
+    def string_value(self, node: Any) -> Optional[str]:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.Name):
+            return self.constants.get(node.id)
+        if isinstance(node, ast.JoinedStr):
+            chunks = []
+            for item in node.values:
+                if isinstance(item, ast.Constant):
+                    chunks.append(str(item.value))
+                elif isinstance(item, ast.FormattedValue) and isinstance(item.value, ast.Name):
+                    chunks.append(self.constants.get(item.value.id, "{" + item.value.id + "}"))
+                else:
+                    return None
+            return "".join(chunks)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left, right = self.string_value(node.left), self.string_value(node.right)
+            return left + right if left is not None and right is not None else None
         return None
-    best: Optional[Tuple[int, int]] = None
-    for node in ast.walk(tree):
-        if not isinstance(
-            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Module)
-        ):
-            continue
-        span = _ast_node_span(text, node)
-        if span and span[0] <= pos < span[1]:
-            if best is None or (span[1] - span[0]) < (best[1] - best[0]):
-                best = span
-    return best
 
+    def selector(self, node: Any, owned: bool, bare: bool = True, expression: bool = False) -> None:
+        if not owned:
+            return
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            start, end = _python_node_span(self.text, node)
+            raw = self.text[start:end]
+            if bare and expression:
+                # Mask SQL data literals and preserve explicit output aliases.
+                spans = _string_spans(raw)
+                if not spans:
+                    return
+                body_start, body_end = spans[0][2:4]
+                body = raw[body_start:body_end]
+                masked = _sql_mask(body)
+                for token in QNAME_RE.finditer(masked):
+                    if re.search(r"(?i)\bAS\s*$", masked[:token.start()]):
+                        continue
+                    self.spans.append((start + body_start + token.start(), start + body_start + token.end()))
+            elif bare and (SIMPLE_IDENT_RE.fullmatch(node.value) or node.value.startswith("`")):
+                self.spans.append((start, end))
+        elif isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            for child in node.elts:
+                self.selector(child, owned, bare, expression)
+        elif isinstance(node, ast.Dict):
+            for key in node.keys:
+                if key is not None:
+                    self.selector(key, owned, True)
+        elif isinstance(node, ast.Call):
+            name = self.dotted(node.func).split(".")[-1]
+            if name in ("lit", "alias"):
+                if isinstance(node.func, ast.Attribute) and name == "alias":
+                    self.selector(node.func.value, owned, False)
+                return
+            if name in ("col", "column", "expr") and node.args:
+                self.selector(node.args[0], owned, True, name == "expr")
+            elif name in {
+                "sum", "avg", "mean", "min", "max", "count", "first", "last",
+                "collect_list", "collect_set", "countDistinct", "asc", "desc",
+                "upper", "lower", "trim", "to_date", "to_timestamp",
+            } and node.args:
+                self.selector(node.args[0], owned, True)
+            else:
+                if isinstance(node.func, ast.Attribute):
+                    self.selector(node.func.value, owned, False)
+                for arg in node.args:
+                    self.selector(arg, owned, False)
+        elif isinstance(node, ast.Attribute):
+            self.expr_owner(node)
+        elif isinstance(node, ast.Subscript):
+            self.expr_owner(node)
+        else:
+            for child in ast.iter_child_nodes(node):
+                self.selector(child, owned, False)
 
-def _python_candidate_has_target_context(
-    text: str,
-    pos: int,
-    target: TableTarget,
-    target_vars: Optional[set] = None,
-    notebook: bool = False,
-) -> bool:
-    """Return True if a Python column literal is tied to the target table.
-
-    The enclosing statement is checked first. For normal Python files the
-    enclosing function/class is also checked, so a DataFrame created from the
-    target earlier in the same function is recognized. Notebook cells are
-    handled by the caller's cross-cell variable set instead.
-    """
-    stmt_span = _python_statement_span(text, pos)
-    if stmt_span is None:
-        return False
-    context = text[stmt_span[0]:stmt_span[1]]
-    probe = FileUnit(index=0, unit_id=None, text=context, language="python")
-    if scan_table_refs(probe, target):
-        return True
-    if target_vars:
-        for name in target_vars:
-            if re.search(r"(?<![\w$])" + re.escape(name) + r"(?![\w$])", context):
-                return True
-    if not notebook:
-        scope_span = _python_scope_span(text, pos)
-        if scope_span is not None:
-            scope_text = text[scope_span[0]:scope_span[1]]
-            scope_probe = FileUnit(
-                index=0, unit_id=None, text=scope_text, language="python"
+    def expr_owner(self, node: Any) -> str:
+        if isinstance(node, ast.Name):
+            owner = self.frames.get(node.id, "unknown")
+            self.has_target_input |= owner == "target"
+            return owner
+        if isinstance(node, ast.Subscript):
+            owner = self.expr_owner(node.value)
+            self.selector(node.slice, owner == "target")
+            return owner
+        if isinstance(node, ast.Attribute):
+            owner = self.expr_owner(node.value)
+            if owner == "target" and node.attr not in {
+                "schema", "columns", "dtypes", "write", "writeStream", "rdd",
+                "stat", "na", "storageLevel", "isStreaming", "sparkSession",
+            }:
+                _, end = _python_node_span(self.text, node)
+                self.spans.append((end - len(node.attr), end))
+            return owner
+        if not isinstance(node, ast.Call):
+            if isinstance(node, ast.Compare):
+                self.ignored.extend(
+                    _python_node_span(self.text, child)
+                    for child in (node.left, *node.comparators)
+                    if isinstance(child, ast.Constant) and isinstance(child.value, str)
+                )
+            for child in ast.iter_child_nodes(node):
+                self.expr_owner(child)
+            return "unknown"
+        name = self.dotted(node.func)
+        method = name.split(".")[-1]
+        if method in ("alias", "lit", "toDF"):
+            self.ignored.extend(_python_node_span(self.text, arg) for arg in node.args)
+        if method == "withColumnRenamed":
+            self.ignored.extend(_python_node_span(self.text, arg) for arg in node.args[1:])
+        is_read = (
+            (name.startswith(("spark.", "sqlContext.")) and method in ("table", "sql"))
+            or name in ("DeltaTable.forName", "dlt.read", "dlt.read_stream")
+        )
+        if is_read:
+            index = 1 if name == "DeltaTable.forName" else 0
+            arg = node.args[index] if len(node.args) > index else next(
+                (kw.value for kw in node.keywords if kw.arg in ("tableName", "name", "sqlQuery")), None
             )
-            if scan_table_refs(scope_probe, target):
-                return True
-            if _target_bound_variables(scope_text, target):
-                return True
-    return False
+            value = self.string_value(arg)
+            owner = "unknown"
+            if value is not None:
+                if method == "sql":
+                    sources = _from_join_refs(_sql_mask(value), "sql")
+                    if len(sources) == 1 and not re.search(r"(?i)\bAS\b", _sql_mask(value)):
+                        owner = "target" if suffix_match(split_qualified_name(sources[0][2]), self.target.parts) else "other"
+                elif QNAME_RE.fullmatch(value):
+                    parts = split_qualified_name(value)
+                    owner = "target" if suffix_match(parts, self.target.parts) else "other"
+                    if self.strict and not _short_ref_policy(parts, self.target.parts, True)[1]:
+                        owner = "unknown"
+            self.has_target_input |= owner == "target"
+            return owner
+        receiver = self.expr_owner(node.func.value) if isinstance(node.func, ast.Attribute) else "unknown"
+        if method in self._selectors:
+            for i, arg in enumerate(node.args):
+                if method == "withColumnRenamed" and i > 0:
+                    continue  # the new output name is not an input column
+                self.selector(arg, receiver == "target", True, method in ("selectExpr", "filter", "where"))
+            for kw in node.keywords:
+                self.selector(kw.value, receiver == "target", False)
+        for arg in node.args:
+            self.expr_owner(arg)
+        if method in ("withColumnRenamed", "toDF"):
+            return "unknown"  # output contract has explicitly changed
+        if method == "agg":
+            return "unknown"
+        if method == "selectExpr" and any(
+            (value := self.string_value(arg)) is None
+            or (value != "*" and QNAME_RE.fullmatch(value) is None)
+            for arg in node.args
+        ):
+            return "unknown"
+        if method == "select" and any(
+            isinstance(child, ast.Call) and self.dotted(child.func).endswith(".alias")
+            for arg in node.args for child in ast.walk(arg)
+        ):
+            return "unknown"  # do not rename a deliberately stable output alias
+        return receiver if method in self._preserving else "unknown"
+
+    def statements(self, statements: Sequence[Any]) -> None:
+        for stmt in statements:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                saved = self.frames, self.constants
+                self.frames, self.constants = dict(self.frames), dict(self.constants)
+                args = getattr(stmt, "args", None)
+                if args:
+                    parameters = list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs)
+                    parameters += [a for a in (args.vararg, args.kwarg) if a]
+                    for arg in parameters:
+                        self.frames.pop(arg.arg, None)
+                        self.constants.pop(arg.arg, None)
+                # A local assigned later must not inherit a same-named global.
+                for child in ast.walk(stmt):
+                    if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
+                        self.frames.pop(child.id, None)
+                        self.constants.pop(child.id, None)
+                self.statements(stmt.body)
+                self.frames, self.constants = saved
+            elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                value = stmt.value
+                owner = self.expr_owner(value) if value is not None else "unknown"
+                constant = self.string_value(value)
+                targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                for target in targets:
+                    for child in ast.walk(target):
+                        if isinstance(child, ast.Name):
+                            self.frames[child.id] = owner
+                            self.constants.pop(child.id, None)
+                            if constant is not None:
+                                self.constants[child.id] = constant
+            elif isinstance(stmt, ast.Expr):
+                self.expr_owner(stmt.value)
+            else:
+                # Analyse branch-local usage, but never carry speculative
+                # assignments into a later statement/cell.
+                saved = dict(self.frames), dict(self.constants)
+                for field in ("test", "value", "iter"):
+                    value = getattr(stmt, field, None)
+                    if isinstance(value, ast.AST):
+                        self.expr_owner(value)
+                for field in ("body", "orelse", "finalbody"):
+                    self.frames, self.constants = dict(saved[0]), dict(saved[1])
+                    self.statements(getattr(stmt, field, []))
+                for handler in getattr(stmt, "handlers", []):
+                    self.frames, self.constants = dict(saved[0]), dict(saved[1])
+                    if handler.name:
+                        self.frames.pop(handler.name, None)
+                        self.constants.pop(handler.name, None)
+                    self.statements(handler.body)
+                self.frames, self.constants = saved
+                for child in ast.walk(stmt):
+                    if isinstance(child, ast.Name) and isinstance(child.ctx, (ast.Store, ast.Del)):
+                        self.frames.pop(child.id, None)
+                        self.constants.pop(child.id, None)
+
+    def analyze(self, text: str) -> None:
+        self.text = text
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            return
+        self.statements(tree.body)
 
 
 def _column_pattern(column: str) -> re.Pattern:
@@ -2438,6 +2887,8 @@ def scan_column_refs(
     target: Optional[TableTarget] = None,
     target_vars: Optional[set] = None,
     notebook: bool = False,
+    python_context: Any = None,
+    strict_short_names: bool = False,
 ) -> List[Dict[str, Any]]:
     """Find references to op.column in one unit."""
     if not op.column:
@@ -2507,6 +2958,8 @@ def scan_column_refs(
         start, end = match.start("tok"), match.end("tok")
         if overlaps_table(start, end):
             continue
+        if language == "python" and python_context is not None and python_context.ignores(start):
+            continue
         matched = match.group("tok")
         if (
             language == "sql"
@@ -2523,6 +2976,13 @@ def scan_column_refs(
         confidence = "high"
         auto = auto_edit
         note_parts = [p for p in [note] if p]
+        if in_sql:
+            region = next((r for r in sql_regions if r[0] <= start < r[1]), (0, len(text)))
+            region_text = text[region[0]:region[1]]
+            local = start - region[0]
+            # Quoted SQL values inside Python strings are data too.
+            if _sql_mask(region_text)[local:local + len(matched)].strip() == "":
+                continue
         if quote == "'" and language == "sql":
             confidence = "low"
             auto = False
@@ -2550,59 +3010,48 @@ def scan_column_refs(
                     if api_context
                     else "Unqualified string literal; verify manually."
                 )
+            elif python_context is not None and python_context.owns(start):
+                note_parts.append("Attribute access on a target-derived DataFrame.")
             else:
                 continue
         if in_sql and target is not None:
-            if language == "sql":
-                stmt_start, stmt_end = _statement_bounds(text, start)
-                if not _statement_contains_target(text, start, target, language):
-                    # The column appears in a statement that does not read/write
-                    # the target table (for example, a sibling query in the file).
-                    continue
-            else:
-                region = next(
-                    (r for r in sql_regions if r[0] <= start < r[1]),
-                    (0, len(text)),
-                )
-                stmt_start, stmt_end = region
-                region_unit = FileUnit(
-                    index=0,
-                    unit_id=None,
-                    text=text[stmt_start:stmt_end],
-                    language="sql",
-                )
-                if not scan_table_refs(region_unit, target):
-                    continue
-            aliases = _target_aliases_in_statement(text, stmt_start, stmt_end, target)
-            prefix = _column_prefix(text, start)
-            if prefix:
-                if prefix.lower() not in aliases:
-                    confidence = "low" if confidence == "high" else confidence
-                    auto = False
-                    note_parts.append(
-                        "Qualified by {0}, which is not a target-table alias; "
-                        "verify the source table before changing the code.".format(prefix)
-                    )
-            else:
-                insert_spans = _insert_target_list_spans(text, stmt_start, stmt_end)
-                in_insert_list = any(s <= start < e for s, e in insert_spans)
-                if not in_insert_list and _statement_ref_count(text, stmt_start, stmt_end) > 1:
-                    confidence = "medium" if confidence == "high" else confidence
-                    auto = False
-                    note_parts.append(
-                        "Unqualified column in a multi-table statement; it may belong "
-                        "to another source."
-                    )
+            stmt_start, stmt_end = _statement_bounds(region_text, local)
+            statement = region_text[stmt_start:stmt_end]
+            statement_refs = scan_table_refs(
+                FileUnit(0, None, statement, "sql"), target, strict_short_names
+            )
+            if not statement_refs:
+                continue
+            owner, reason = _sql_column_owner(statement, local - stmt_start, column, target)
+            if owner == "alias":
+                continue
+            if owner != "target":
+                auto = False
+                confidence = "medium" if owner == "unknown" else "low"
+            note_parts.append(reason)
+            scope_notes = [
+                r["note"] for r in statement_refs
+                if any(_is_template_part(p) for p in r["parts"][:-1])
+                or len(r["parts"]) > len(target.parts)
+            ]
+            if scope_notes:
+                note_parts.extend(dict.fromkeys(scope_notes))
+                confidence = "medium" if confidence == "high" else confidence
+            if strict_short_names and not any(r["auto_fixable"] for r in statement_refs):
+                auto = False
+                note_parts.append("Strict mode requires a resolved, fully qualified target reference.")
         if language == "python" and not in_sql and target is not None:
-            if not _python_candidate_has_target_context(
-                text, start, target, target_vars=target_vars, notebook=notebook
-            ):
+            if python_context is None or not python_context.owns(start):
                 auto = False
                 confidence = "low" if confidence == "high" else confidence
                 note_parts.append(
                     "Could not tie this column reference to the target table; "
                     "verify the receiver before changing the code."
                 )
+            else:
+                auto = auto_edit
+                confidence = "high"
+                note_parts.append("Resolved target-derived DataFrame receiver.")
         if critical:
             confidence = "medium" if confidence == "high" else confidence
         if not auto_edit:
@@ -2615,7 +3064,17 @@ def scan_column_refs(
             note_parts.append("Column is not present in the loaded table schema.")
         replacement = None
         if op.kind == "rename_column" and op.new_column:
-            replacement = _column_replacement(matched, unquote_identifier(op.new_column))
+            new_column = unquote_identifier(op.new_column)
+            replacement = _column_replacement(matched, new_column)
+            if language == "python" and not in_sql:
+                if quote:
+                    replacement = replacement.replace("\\", "\\\\").replace(quote[0], "\\" + quote[0])
+                elif text[start - 1:start] == "." and (
+                    not SIMPLE_IDENT_RE.fullmatch(new_column) or keyword.iskeyword(new_column)
+                ):
+                    start -= 1
+                    matched = "." + matched
+                    replacement = "[" + repr(new_column) + "]"
         candidates.append(
             {
                 "start": start,
@@ -2634,6 +3093,10 @@ def scan_column_refs(
             start, end = match.start("tok"), match.end("tok")
             if overlaps_table(start, end):
                 continue
+            if _in_regions(sql_regions, start) or _span_contains(string_spans, start):
+                continue
+            if any(c["start"] <= start < c["end"] for c in candidates):
+                continue
             # Ignore numeric-looking access such as 1.amount.
             if start > 0 and text[start - 1] == "." and start > 1 and text[start - 2].isdigit():
                 continue
@@ -2650,6 +3113,7 @@ def scan_column_refs(
                     match.group("tok")
                 )
             )
+            owned = python_context is not None and python_context.owns(start)
             candidates.append(
                 {
                     "start": start - 1,
@@ -2658,7 +3122,7 @@ def scan_column_refs(
                     "replacement": replacement,
                     "kind": kind,
                     "confidence": "medium" if not critical else "low",
-                    "auto_fixable": False,
+                    "auto_fixable": bool(owned and auto_edit and replacement is not None),
                     "note": " ".join(note_parts),
                 }
             )
@@ -2998,18 +3462,21 @@ def scan_repository(
         # `df.select("amount")` be scanned even though the cell itself does not
         # repeat the table name.
         unit_refs: Dict[int, List[Dict[str, Any]]] = {}
-        target_vars: set = set()
+        python_contexts: Dict[int, _PythonReferences] = {}
+        previous_python: Any = None
         for unit in loaded.units:
             refs = scan_table_refs(
                 unit, target, strict_short_names=cfg.strict_short_names
             )
             unit_refs[unit.index] = refs
-            target_vars.update(_target_bound_variables(unit.text, target))
+            if unit.language == "python":
+                context = _PythonReferences(
+                    target, previous_python if loaded.is_notebook else None, cfg.strict_short_names
+                )
+                context.analyze(unit.text)
+                python_contexts[unit.index] = context
+                previous_python = context
         file_has_ref = any(unit_refs.values())
-        var_patterns = [
-            re.compile(r"(?<![\w$])" + re.escape(name) + r"(?![\w$])")
-            for name in sorted(target_vars)
-        ]
         for unit in loaded.units:
             refs = unit_refs.get(unit.index, [])
             ref_spans = [(r["start"], r["end"]) for r in refs]
@@ -3020,6 +3487,17 @@ def scan_repository(
                     )
                     if replacement == ref["matched"]:
                         continue
+                    auto = bool(ref["auto_fixable"])
+                    note = ref["note"]
+                    if any(_is_template_part(p) for p in ref["parts"][:-1]) and (
+                        len(new_table_parts) > 1 and (
+                            len(target.parts) == 1
+                            or [p.lower() for p in target.parts[:-1]]
+                            != [p.lower() for p in new_table_parts[:-1]]
+                        )
+                    ):
+                        auto = False
+                        note += " Catalog/schema move cannot be expressed by preserving these templates; review manually."
                     line_no, col_no, line, _, _ = line_info(unit.text, ref["start"])
                     after = line_after_replacement(
                         unit.text, ref["start"], ref["end"], replacement
@@ -3039,14 +3517,15 @@ def scan_repository(
                             kind="table_reference",
                             operation=rename_table_op.describe(),
                             confidence=ref["confidence"],
-                            auto_fixable=bool(ref["auto_fixable"]),
-                            note=ref["note"],
+                            auto_fixable=auto,
+                            note=note,
                             context=line,
                             before=line,
                             after=after,
                         )
                     )
-            unit_uses_target_var = any(p.search(unit.text) for p in var_patterns)
+            context = python_contexts.get(unit.index)
+            unit_uses_target_var = bool(context and context.has_target_input)
             for op in column_ops:
                 if not op.column:
                     continue
@@ -3064,8 +3543,9 @@ def scan_repository(
                     metadata,
                     auto_edit=op.kind == "rename_column",
                     target=target,
-                    target_vars=target_vars if loaded.is_notebook else None,
                     notebook=loaded.is_notebook,
+                    python_context=context,
+                    strict_short_names=cfg.strict_short_names,
                 )
                 for cand in col_candidates:
                     line_no, col_no, line, _, _ = line_info(unit.text, cand["start"])
@@ -3179,12 +3659,44 @@ def scan_repository(
         seen_matches.add(key)
         unique_matches.append(match)
     result.matches = unique_matches
+    _populate_line_previews(result)
     return result
 
 
 # ---------------------------------------------------------------------------
 # Operation planning, code editing, backups
 # ---------------------------------------------------------------------------
+
+
+def _populate_line_previews(scan: ScanResult) -> None:
+    """Apply all safe edits on a line together, retaining the original snapshot."""
+    grouped: Dict[Tuple[str, int, int], List[ImpactMatch]] = defaultdict(list)
+    units = {(lf.path, u.index): u for lf in scan.loaded_files for u in lf.units}
+    for match in scan.matches:
+        grouped[(match.path, match.unit_index, match.line)].append(match)
+    # Never silently pick one of two contradictory edits to the same token.
+    for matches in grouped.values():
+        edits = [m for m in matches if m.auto_fixable and m.replacement is not None]
+        for i, left in enumerate(edits):
+            for right in edits[i + 1:]:
+                if left.start < right.end and right.start < left.end:
+                    if (left.start, left.end, left.replacement) != (right.start, right.end, right.replacement):
+                        for match in (left, right):
+                            match.auto_fixable = False
+                            match.note += " Conflicting overlapping edits; manual review required."
+    for (path, index, _), matches in grouped.items():
+        text = units[(path, index)].text
+        start = line_info(text, matches[0].start)[3]
+        end = max(line_info(text, m.end - 1)[4] for m in matches)
+        before = text[start:end].rstrip("\r")
+        replacements = [
+            (m.start - start, m.end - start, m.replacement)
+            for m in matches if m.auto_fixable and m.replacement is not None
+        ]
+        after = apply_replacements(before, replacements)
+        for match in matches:
+            match.before = before
+            match.after = after
 
 
 def normalize_operations(raw_operations: Any) -> List[Operation]:
@@ -4375,7 +4887,7 @@ def build_migration_scripts(
         "",
         "RUN ORDER",
         "---------",
-        "0. Review impact_report.md / impact_report.html and every diff.",
+        "0. Review impact_report.md, impact_analysis.csv and every diff.",
         "1. 00_preflight.sql  - inspect schema, properties, grants, row count.",
         "2. 01_backup.sql     - create and verify the backup. Do not skip.",
         "3. 02_alter_inplace.sql - preferred path. If it is not supported, use 03.",
@@ -4613,32 +5125,30 @@ def report_to_markdown(report: ImpactReport) -> str:
             lines.append("Metadata note: {0}".format(meta.error))
         lines.append("")
 
-    lines.append("## Proposed changes")
+    lines.append("## Line-level impact analysis")
+    lines.append("")
+    lines.append(
+        "`before` is the original source; `after` includes ALL planned automatic edits on that line. "
+        "The same preview is retained after apply. Manual-only lines remain unchanged. "
+        "`line_number` is the original file line (cell-local for .ipynb; see `cell`)."
+    )
     lines.append("")
     if not report.matches:
         lines.append("No code references matched the requested operation.")
     else:
-        lines.append("| # | Location | Kind | Confidence | Auto | Current | After | Note |")
-        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
-        for idx, match in enumerate(report.matches[:1000], 1):
-            lines.append(
-                "| {0} | `{1}` | {2} | {3} | {4} | `{5}` | `{6}` | {7} |".format(
-                    idx,
-                    _md_cell(match.location),
-                    _md_cell(match.kind),
-                    _md_cell(match.confidence),
-                    "yes" if match.auto_fixable else "no",
-                    _md_cell(match.before or match.matched),
-                    _md_cell(match.after if match.after is not None else ""),
-                    _md_cell(match.note),
-                )
-            )
-        if len(report.matches) > 1000:
-            lines.append(
-                "| ... | ... | ... | ... | ... | ... | ... | {0} more rows in matches.csv |".format(
-                    len(report.matches) - 1000
-                )
-            )
+        fields = ("file_path", "file_name", "before", "after", "line_number", "cell", "status")
+        lines.append("| " + " | ".join(fields) + " |")
+        lines.append("| " + " | ".join("---" for _ in fields) + " |")
+        rows = report.impact_rows()
+        for row in rows[:1000]:
+            lines.append("| " + " | ".join(_md_cell(row[f]) for f in fields) + " |")
+        if len(rows) > 1000:
+            lines.append("\n{0} more lines in `impact_analysis.csv`.".format(len(rows) - 1000))
+        manual = [m for m in report.matches if not m.auto_fixable]
+        if manual:
+            lines.extend(["", "### References requiring review", ""])
+            for match in manual[:500]:
+                lines.append("- `{0}`: {1}".format(match.location, match.note))
     lines.append("")
 
     if report.warnings:
@@ -4801,274 +5311,31 @@ def render_dependency_dot(report: ImpactReport) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _html_escape(value: Any) -> str:
-    return html.escape("" if value is None else str(value), quote=True)
-
-
-def report_to_html(report: ImpactReport) -> str:
-    summary = report.summary()
-    risk = report.risk_level.lower()
-    risk_class = {"high": "risk-high", "medium": "risk-medium", "low": "risk-low"}.get(
-        risk, "risk-low"
-    )
-    parts: List[str] = []
-    parts.append(
-        """<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SQL Impact Analysis - {table}</title>
-<style>
-:root {{ color-scheme: light; }}
-body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
-       margin: 0; padding: 28px; color: #17202a; background: #f6f8fa; }}
-h1, h2, h3 {{ line-height: 1.25; }}
-h1 {{ margin-top: 0; }}
-.wrap {{ max-width: 1280px; margin: 0 auto; }}
-.card {{ background: #fff; border: 1px solid #d8dee4; border-radius: 10px;
-         padding: 18px 20px; margin: 16px 0; box-shadow: 0 1px 2px rgba(0,0,0,.04); }}
-.grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }}
-.metric {{ background: #f6f8fa; border-radius: 8px; padding: 12px; }}
-.metric .n {{ font-size: 24px; font-weight: 700; }}
-.metric .l {{ font-size: 12px; color: #57606a; text-transform: uppercase; letter-spacing: .04em; }}
-.risk-high {{ color: #b42318; }} .risk-medium {{ color: #9a6700; }} .risk-low {{ color: #1a7f37; }}
-.badge {{ display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }}
-.badge.high {{ background: #ffebe9; color: #b42318; }}
-.badge.medium {{ background: #fff8c5; color: #7d4e00; }}
-.badge.low {{ background: #dafbe1; color: #1a7f37; }}
-table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
-th, td {{ text-align: left; vertical-align: top; padding: 7px 8px; border-bottom: 1px solid #eaeef2; }}
-th {{ background: #f6f8fa; position: sticky; top: 0; }}
-tr:hover td {{ background: #fbfcfd; }}
-code, pre {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
-code {{ font-size: 12px; }}
-pre {{ background: #0d1117; color: #e6edf3; padding: 14px; border-radius: 8px;
-       overflow: auto; font-size: 12px; line-height: 1.45; }}
-pre .add {{ color: #7ee787; }} pre .del {{ color: #ffa198; }} pre .hunk {{ color: #79c0ff; }}
-.note {{ color: #57606a; font-size: 13px; }}
-.toc a {{ color: #0969da; text-decoration: none; margin-right: 14px; }}
-details summary {{ cursor: pointer; font-weight: 600; margin: 8px 0; }}
-</style></head><body><div class="wrap">
-"""
-    )
-    parts.append("<h1>SQL Impact Analysis: <code>{0}</code></h1>".format(_html_escape(report.table)))
-    if report.applied:
-        parts.append(
-            '<div class="card"><strong>SUCCESS:</strong> {0} file(s) and {1} reference(s) updated. '
-            "{2} reference(s) still need manual review.</div>".format(
-                report.applied_files,
-                report.applied_matches,
-                report.remaining_matches,
-            )
-        )
-    elif report.apply:
-        parts.append(
-            '<div class="card"><strong>No automatic edits were available.</strong> '
-            "{0} reference(s) require manual review.</div>".format(
-                report.remaining_matches
-            )
-        )
-    else:
-        parts.append(
-            '<div class="card"><strong>Dry run:</strong> no files were modified. '
-            "Review the proposed changes, then re-run with <code>apply=True</code>.</div>"
-        )
-    parts.append(
-        '<p class="note">Generated {0} · Repo <code>{1}</code> · Risk <span class="{2}"><strong>{3}</strong></span></p>'.format(
-            _html_escape(report.generated_at),
-            _html_escape(report.repo_path),
-            risk_class,
-            _html_escape(report.risk_level.upper()),
-        )
-    )
-    parts.append('<div class="grid">')
-    for key in (
-        "files_scanned",
-        "files_impacted",
-        "references",
-        "table_references",
-        "column_references",
-        "auto_fixable",
-        "manual_review",
-        "warnings",
-    ):
-        parts.append(
-            '<div class="metric"><div class="n">{0}</div><div class="l">{1}</div></div>'.format(
-                summary.get(key, 0), _html_escape(key.replace("_", " "))
-            )
-        )
-    parts.append("</div>")
-    if report.risk_reasons:
-        parts.append('<div class="card"><h2>Risk</h2><ul>')
-        for reason in report.risk_reasons:
-            parts.append("<li>{0}</li>".format(_html_escape(reason)))
-        parts.append("</ul></div>")
-
-    if report.metadata is not None:
-        meta = report.metadata
-        parts.append('<div class="card"><h2>Table metadata</h2><table>')
-        for label, value in (
-            ("Exists", meta.exists),
-            ("Type", meta.table_type),
-            ("Provider", meta.provider),
-            ("Column mapping", meta.column_mapping_mode()),
-            ("Current version", meta.current_version),
-            ("Partition columns", ", ".join(meta.partition_columns)),
-            ("Clustering columns", ", ".join(meta.clustering_columns)),
-            ("Location", meta.location),
-            ("Owner", meta.owner),
-        ):
-            parts.append(
-                "<tr><th>{0}</th><td><code>{1}</code></td></tr>".format(
-                    _html_escape(label), _html_escape(value)
-                )
-            )
-        parts.append("</table>")
-        if meta.error:
-            parts.append('<p class="note">{0}</p>'.format(_html_escape(meta.error)))
-        parts.append("</div>")
-
-    parts.append('<div class="card"><h2>Proposed changes</h2>')
-    if not report.matches:
-        parts.append("<p>No code references matched the requested operation.</p>")
-    else:
-        parts.append("<table><thead><tr><th>#</th><th>Location</th><th>Kind</th>"
-                     "<th>Confidence</th><th>Auto</th><th>Current</th><th>After</th><th>Note</th>"
-                     "</tr></thead><tbody>")
-        for idx, match in enumerate(report.matches[:1000], 1):
-            badge = "high" if match.confidence == "high" else (
-                "medium" if match.confidence == "medium" else "low"
-            )
-            parts.append(
-                "<tr><td>{0}</td><td><code>{1}</code></td><td>{2}</td>"
-                '<td><span class="badge {3}">{4}</span></td><td>{5}</td>'
-                "<td><code>{6}</code></td><td><code>{7}</code></td><td>{8}</td></tr>".format(
-                    idx,
-                    _html_escape(match.location),
-                    _html_escape(match.kind),
-                    badge,
-                    _html_escape(match.confidence),
-                    "yes" if match.auto_fixable else "no",
-                    _html_escape(match.before or match.matched),
-                    _html_escape(match.after if match.after is not None else ""),
-                    _html_escape(match.note),
-                )
-            )
-        parts.append("</tbody></table>")
-        if len(report.matches) > 1000:
-            parts.append(
-                '<p class="note">Showing first 1000 of {0}; full list in matches.csv.</p>'.format(
-                    len(report.matches)
-                )
-            )
-    parts.append("</div>")
-
-    if report.warnings:
-        parts.append('<div class="card"><h2>Warnings / manual review</h2>'
-                     "<table><thead><tr><th>Severity</th><th>Location</th><th>Kind</th><th>Message</th>"
-                     "</tr></thead><tbody>")
-        for warning in report.warnings[:500]:
-            parts.append(
-                '<tr><td><span class="badge {0}">{1}</span></td><td><code>{2}</code></td>'
-                "<td>{3}</td><td>{4}</td></tr>".format(
-                    warning.severity,
-                    _html_escape(warning.severity.upper()),
-                    _html_escape(warning.location),
-                    _html_escape(warning.kind),
-                    _html_escape(warning.message),
-                )
-            )
-        parts.append("</tbody></table></div>")
-
-    if report.file_changes:
-        parts.append('<div class="card"><h2>Preview: how the code will look after</h2>')
-        for change in report.file_changes:
-            if not change.diff:
-                continue
-            parts.append("<details><summary>{0}</summary>".format(_html_escape(change.loaded.rel_path)))
-            diff_lines = []
-            for line in _truncate_lines(change.diff, 300).splitlines():
-                cls = "add" if line.startswith("+") else ("del" if line.startswith("-") else ("hunk" if line.startswith("@@") else ""))
-                diff_lines.append(
-                    '<span class="{0}">{1}</span>'.format(cls, _html_escape(line))
-                )
-            parts.append("<pre>" + "\n".join(diff_lines) + "</pre></details>")
-        parts.append('<p class="note">Full diff: code_changes.diff</p></div>')
-
-    lineage = report.lineage or {}
-    if lineage:
-        parts.append('<div class="card"><h2>Unity Catalog lineage / runtime impact</h2>')
-        if not lineage.get("available"):
-            parts.append(
-                '<p class="note">Lineage was not available. Use lineage_queries.sql as an admin.</p>'
-            )
-        for key, title in (("downstream_tables", "Downstream readers"),
-                           ("upstream_tables", "Upstream writers")):
-            rows = lineage.get(key) or []
-            if not rows:
-                continue
-            parts.append("<h3>{0} ({1})</h3><table><thead><tr><th>Table</th><th>Type</th>"
-                         "<th>Entity</th><th>Entity ID</th><th>Last seen</th></tr></thead><tbody>".format(
-                             _html_escape(title), len(rows)))
-            for row in rows[:100]:
-                name = row.get("target_table_full_name") or row.get("source_table_full_name") or ""
-                parts.append(
-                    "<tr><td><code>{0}</code></td><td>{1}</td><td>{2}</td><td>{3}</td><td>{4}</td></tr>".format(
-                        _html_escape(name),
-                        _html_escape(row.get("target_table_type") or row.get("source_table_type") or ""),
-                        _html_escape(row.get("entity_type")),
-                        _html_escape(row.get("entity_id")),
-                        _html_escape(row.get("last_seen")),
-                    )
-                )
-            parts.append("</tbody></table>")
-        errors = lineage.get("errors") or []
-        if errors:
-            parts.append('<p class="note">Lineage warnings: {0}</p>'.format(
-                _html_escape("; ".join(errors))
-            ))
-        parts.append("</div>")
-
-    parts.append('<div class="card"><h2>Generated scripts</h2><ul>')
-    for name, path in report.scripts.items():
-        parts.append(
-            "<li><code>{0}</code> — <code>{1}</code></li>".format(
-                _html_escape(name), _html_escape(path)
-            )
-        )
-    parts.append("</ul>")
-    if report.restore_script:
-        parts.append(
-            "<p>Code rollback: <code>python {0}</code></p>".format(
-                _html_escape(report.restore_script)
-            )
-        )
-    parts.append("</div>")
-    if report.errors:
-        parts.append('<div class="card"><h2>Errors</h2><ul>')
-        for error in report.errors:
-            parts.append("<li>{0}</li>".format(_html_escape(error)))
-        parts.append("</ul></div>")
-    parts.append("</div></body></html>")
-    return "".join(parts)
-
-
 ImpactReport.to_markdown = report_to_markdown  # type: ignore[attr-defined]
-ImpactReport.to_html = report_to_html  # type: ignore[attr-defined]
 
 
 def write_artifacts(report: ImpactReport) -> Dict[str, str]:
     os.makedirs(report.output_dir, exist_ok=True)
     artifacts: Dict[str, str] = {}
     md_path = os.path.join(report.output_dir, "impact_report.md")
-    html_path = os.path.join(report.output_dir, "impact_report.html")
     json_path = os.path.join(report.output_dir, "impact_report.json")
     csv_path = os.path.join(report.output_dir, "matches.csv")
     diff_path = os.path.join(report.output_dir, "code_changes.diff")
     manifest_path = os.path.join(report.output_dir, "manifest.json")
     artifacts["markdown"] = _write_text_file(md_path, report.to_markdown())
-    artifacts["html"] = _write_text_file(html_path, report.to_html())
+    impact_path = os.path.join(report.output_dir, "impact_analysis.csv")
+    with open(impact_path, "w", encoding="utf-8", newline="") as handle:
+        fields = [
+            "file_path", "file_name", "before", "after", "line_number",
+            "cell", "table", "status", "applied", "manual_review", "note",
+        ]
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(report.impact_rows())
+    artifacts["impact_csv"] = impact_path
     with open(csv_path, "w", encoding="utf-8", newline="") as handle:
         fields = [
+            "file_path", "file_name", "line_number",
             "location", "rel_path", "unit", "line", "kind", "operation",
             "confidence", "auto_fixable", "applied", "matched", "replacement",
             "before", "after", "note",
@@ -5078,6 +5345,9 @@ def write_artifacts(report: ImpactReport) -> Dict[str, str]:
         for match in report.matches:
             writer.writerow(
                 {
+                    "file_path": match.path,
+                    "file_name": os.path.basename(match.path),
+                    "line_number": match.line,
                     "location": match.location,
                     "rel_path": match.rel_path,
                     "unit": match.unit_id or "",
@@ -5105,6 +5375,8 @@ def write_artifacts(report: ImpactReport) -> Dict[str, str]:
         os.path.join(report.output_dir, "dependency_graph.dot"),
         render_dependency_dot(report),
     )
+    artifacts["manifest"] = manifest_path
+    artifacts["json"] = json_path
     report.artifacts.update(artifacts)
     manifest = report.to_dict()
     manifest["file_hashes"] = {
@@ -5117,10 +5389,10 @@ def write_artifacts(report: ImpactReport) -> Dict[str, str]:
         }
         for change in report.file_changes
     }
-    artifacts["manifest"] = _write_text_file(
+    _write_text_file(
         manifest_path, json.dumps(manifest, indent=2, default=str) + "\n"
     )
-    artifacts["json"] = _write_text_file(
+    _write_text_file(
         json_path, json.dumps(report.to_dict(), indent=2, default=str) + "\n"
     )
     report.artifacts.update(artifacts)
@@ -5188,7 +5460,7 @@ def _print_summary(report: ImpactReport) -> None:
     else:
         print("DRY RUN: no files were modified.")
     print("Report: {0}".format(report.artifacts.get("markdown", "")))
-    print("HTML  : {0}".format(report.artifacts.get("html", "")))
+    print("Table : {0}".format(report.artifacts.get("impact_csv", "")))
     if report.scripts:
         print("Scripts:")
         for name, path in report.scripts.items():
@@ -5271,28 +5543,30 @@ def run_impact_analysis(
         raise FileNotFoundError("Repository path not found: {0}".format(repo_path))
 
     session = get_spark_session(spark)
-    target = TableTarget(
+    requested_target = TableTarget(
         parts=split_qualified_name(table),
         original=str(table).strip(),
     )
     target = qualify_target(
-        target,
+        requested_target,
         session,
         default_catalog=default_catalog,
         default_schema=default_schema,
     )
+    # A table-only input intentionally scopes the code scan by literal table name.
+    # Do not silently narrow it to an unrelated notebook session's default schema.
+    scan_target = (
+        requested_target if len(requested_target.parts) == 1 and not default_catalog and not default_schema
+        else target
+    )
     rename_table_op = next((op for op in ops if op.kind == "rename_table"), None)
     new_table_parts: Optional[List[str]] = None
+    code_new_table_parts: Optional[List[str]] = None
     if rename_table_op and rename_table_op.new_name:
+        requested_new_parts = split_qualified_name(rename_table_op.new_name)
         new_target = TableTarget(
-            parts=split_qualified_name(rename_table_op.new_name),
+            parts=requested_new_parts,
             original=rename_table_op.new_name,
-        )
-        new_target = qualify_target(
-            new_target,
-            session,
-            default_catalog=default_catalog,
-            default_schema=default_schema,
         )
         if len(new_target.parts) < len(target.parts):
             # Resolve a short new name against the target's catalog/schema, not
@@ -5302,11 +5576,20 @@ def run_impact_analysis(
                 parts=prefix + list(new_target.parts),
                 original=new_target.original,
             )
+        new_target = qualify_target(
+            new_target, session,
+            default_catalog=default_catalog, default_schema=default_schema,
+        )
         if [p.lower() for p in new_target.parts] == [
             p.lower() for p in target.parts
         ]:
             raise ValueError("rename_table new_name is the same as the current table.")
         new_table_parts = list(new_target.parts)
+        code_new_table_parts = (
+            requested_new_parts
+            if len(scan_target.parts) == 1 and len(requested_new_parts) == 1
+            else new_table_parts
+        )
         # Use fully qualified names in generated SQL when context is available.
         rename_table_op.new_name = new_target.full_name
 
@@ -5352,15 +5635,25 @@ def run_impact_analysis(
     )
     scan = scan_repository(
         repo_root,
-        target,
+        scan_target,
         ops,
         config=config,
         metadata=metadata,
-        new_table_parts=new_table_parts,
+        new_table_parts=code_new_table_parts,
     )
     report.files_scanned = len(scan.loaded_files)
     report.matches = scan.matches
     report.warnings = scan.warnings
+    if len(scan_target.parts) == 1:
+        report.warnings.append(WarningItem(
+            path=repo_root, rel_path="", unit_id=None, line=None,
+            severity="medium", kind="table_name_scope",
+            message=(
+                "Table-name-only scan includes matching table names across catalog/schema qualifiers. "
+                "Runtime job parameters are not resolved. Generated SQL targets {0}; review its "
+                "qualification or supply a fully qualified table/defaults before deployment."
+            ).format(target.full_name),
+        ))
     report.errors.extend(scan.errors)
     report.file_changes = build_file_changes(scan, ops)
     loaded_rel_paths = {lf.rel_path for lf in scan.loaded_files}
@@ -5413,20 +5706,10 @@ def run_impact_analysis(
 
 
 def display_report(report: ImpactReport) -> str:
-    """Best-effort display of the HTML report. Returns the HTML string.
-
-    In a Databricks notebook, prefer:
-        displayHTML(report.to_html())
-    because notebook builtins are not visible inside imported modules.
-    """
-    html_text = report.to_html()
-    try:
-        from IPython.display import HTML, display  # type: ignore
-
-        display(HTML(html_text))
-    except Exception:
-        print(report.to_markdown())
-    return html_text
+    """Print the Markdown report; no HTML report is rendered or generated."""
+    text = report.to_markdown()
+    print(text)
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -5567,4 +5850,3 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

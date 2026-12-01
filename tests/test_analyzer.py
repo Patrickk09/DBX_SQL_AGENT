@@ -604,7 +604,7 @@ def test_report_artifacts_are_written(tmp_path):
     )
     for name in (
         "impact_report.md",
-        "impact_report.html",
+        "impact_analysis.csv",
         "impact_report.json",
         "matches.csv",
         "code_changes.diff",
@@ -619,7 +619,8 @@ def test_report_artifacts_are_written(tmp_path):
     ):
         assert (tmp_path / "out" / name).exists(), name
     assert "SQL Impact Analysis" in report.to_markdown()
-    assert "<!doctype html>" in report.to_html()
+    assert not (tmp_path / "out" / "impact_report.html").exists()
+    assert "html" not in report.artifacts
 
 
 def test_risk_meets_threshold():

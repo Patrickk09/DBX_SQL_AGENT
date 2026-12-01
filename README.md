@@ -1,7 +1,7 @@
 # Databricks SQL Impact Analyzer (DBX SQL Agent)
 
 **DBX SQL Agent** is a single-file Python tool for planning a Databricks table schema
-change. It scans a repository for every place that touches a table or column, shows
+change. It scans a repository for references it can resolve to a table or column, shows
 the exact lines that would change, optionally rewrites safe table/column renames, and
 generates a runnable migration runbook (backup, ALTER, rebuild fallback, validation,
 rollback, grants).
@@ -29,12 +29,13 @@ and Unity Catalog lineage.
    names, partition/clustering columns, missing column mapping, and stale DDL.
 6. Optionally queries `system.access.table_lineage`, `system.access.column_lineage`,
    and `system.query.history` for impact outside the repository.
-7. Produces an HTML report, Markdown report, JSON manifest, CSV of matches, unified
-   diff, and the SQL migration scripts.
+7. Produces a native Databricks results table, CSV line-impact table, Markdown report,
+   JSON manifest, reference CSV, unified diff, and SQL migration scripts. No HTML reports.
 
 ## Safety model
 
-* **Dry run by default.** Nothing is written unless `apply=True` / `--apply` is passed.
+* **Dry run by default.** Source files are not modified unless `apply=True` / `--apply`
+  is passed. Reports and SQL scripts are written in both modes; live SQL is never run.
 * **Backups before writes.** Every modified file is copied to `code_backup/`, and a
   `restore_code.py` script is generated.
 * **Atomic writes.** Files are written through a temporary file and renamed.
@@ -44,10 +45,11 @@ and Unity Catalog lineage.
   value references can be rewritten. Add-column changes are additive and are only
   reported. Drop-column code edits are intentionally manual because the correct query
   rewrite depends on business semantics.
-* **Conservative matching.** A bare table name such as `orders` is reported as
-  medium-confidence but is not auto-edited, because it may resolve to another table or
-  a CTE alias. Fully qualified names are high-confidence. Use
-  `strict_short_names=True` to make every short reference manual.
+* **Conservative matching.** A bare reference such as `orders` against a fully qualified
+  target stays manual unless explicit `USE CATALOG` / `USE SCHEMA` statements resolve
+  it. A deliberately table-name-only target searches matching table names across
+  qualifiers; review its scope carefully. `strict_short_names=True` also keeps unresolved
+  template qualifiers manual.
 * **No silent guessing.** If live metadata is unavailable, the scripts contain explicit
   TODOs rather than a fabricated schema.
 
@@ -183,8 +185,9 @@ report = run_impact_analysis(
     include_lineage=True,
 )
 
-displayHTML(report.to_html())   # notebook builtin
 print(report.to_markdown())
+# Or use the ready-made notebook driver for a native Databricks results table.
+rows = report.impact_rows()
 ```
 
 When an active Spark session exists, the analyzer uses it automatically for table
@@ -265,7 +268,7 @@ subsequent scans. If the repo is read-only, a temporary directory is used.
 | File | Description |
 | --- | --- |
 | `impact_report.md` | Human-readable report with line-level matches, warnings, and diffs. |
-| `impact_report.html` | Self-contained HTML report, suitable for `displayHTML`. |
+| `impact_analysis.csv` | One row per original source line: `file_path`, `file_name`, `before`, `after`, `line_number`, plus cell, table, status and notes. |
 | `impact_report.json` | Full machine-readable report. |
 | `manifest.json` | Report plus before/after hashes for every touched file. |
 | `matches.csv` | Every match as a CSV row. |
@@ -284,14 +287,57 @@ subsequent scans. If the repo is read-only, a temporary directory is used.
 | `restore_code.py` | Copies every backup back to its original location. |
 
 Run the SQL scripts in numeric order. `02_alter_inplace.sql` and
-`03_rebuild_table.sql` are alternative paths; do not run both.
+`03_rebuild_table.sql` are alternative paths; do not run both. `05_rollback.sql`
+is for rollback only, not part of a successful forward migration.
+
+### Before / after table (both apply modes)
+
+`databricks_impact_analysis.py` displays the following as a native results table.
+The same rows are in `impact_analysis.csv` and `impact_report.json` (`impact_rows`).
+For Python callers, use `report.impact_rows()`.
+
+| file_path | file_name | before | after | line_number |
+| --- | --- | --- | --- | --- |
+| /Workspace/my-repo/orders.sql | orders.sql | SELECT amount, amount * 2 FROM {cat}.{schema}.orders; | SELECT order_amount, order_amount * 2 FROM {cat}.{schema}.orders; | 12 |
+
+* `before` is retained from the original scan, even after a successful apply.
+* `after` is the **full planned line**, combining all automatic edits on that line.
+  Manual-only tokens remain unchanged; it never pretends that manual fixes were applied.
+* `status` is `planned`, `applied`, `manual_review`, or `not_applied` (write failed),
+  with `_with_manual_review` when a line has both automatic and manual references.
+  `after` is still a plan if a write failed; check status/errors, not just the preview.
+* `.py`/`.sql` line numbers refer to the original file. `.ipynb` line numbers are
+  cell-local, distinguished by the `cell` column.
+* No HTML renderer or HTML report is included. Use Markdown, CSV, JSON or the native
+  Databricks table instead.
+
+### Smarter automatic renames
+
+Automatic editing now handles more **provable** cases, without a force-replace switch:
+
+* `{outcatalog}.{schema}.hospital_encounter`, `${catalog}.${schema}.table`, and simple
+  `{{ catalog }}.{{ schema }}.table` qualifiers. Parameters are preserved, never replaced
+  by hard-coded environment names. Job values are not evaluated or inferred.
+* Destination INSERT column lists, unqualified MERGE/UPDATE assignment targets, and
+  SELECT columns from a single source are resolved separately. A destination rename
+  does **not** rename an unrelated source's same-named column.
+* Target aliases, simple single-source passthrough CTEs and derived tables. Explicit
+  output aliases remain stable; complex/ambiguous derived columns stay manual.
+* Python DataFrame copies/chains, multiline selectors, attributes (`df.amount`),
+  subscripts (`df["amount"]`), common column expressions/aggregates, and simple table
+  string constants/f-strings. Reassignments and notebook cell order are respected.
+* Short table references with explicit matching `USE CATALOG` / `USE SCHEMA` context.
+
+Keep `strict_short_names=false` for normal template matching. Strict mode deliberately
+leaves unresolved qualifiers manual. Add/drop column query rewrites remain manual:
+choosing a replacement expression or removing a business calculation is not a safe rename.
 
 ## Supported operations
 
 | Kind | Auto code edits | Notes |
 | --- | --- | --- |
 | `rename_table` | Yes, for table references | Updates SQL, DataFrame/API strings, notebooks, and config values. |
-| `rename_column` | Yes, for column references in target-table statements | Source-side aliases and ambiguous multi-table references are manual. |
+| `rename_column` | Yes, for columns resolved to the target | Handles target-derived aliases/receivers; unrelated sources and ambiguous multi-table columns stay manual. |
 | `add_column` | No | Reports wildcard/positional writers; generates `ALTER TABLE ... ADD COLUMNS`. |
 | `drop_column` | No | Reports every reference and generates the ALTER/rebuild; code edits are manual. |
 
@@ -384,12 +430,12 @@ adding safe execution.
 | --- | --- | --- |
 | Static scan (SQL / Python / notebooks / `databricks.yml` / job JSON) | Yes | Yes (we scan YAML/JSON config and Databricks `# MAGIC` too) |
 | Unity Catalog lineage | Direct + transitive downstream | Direct + transitive downstream (`--max-depth`) |
-| Dependency graph | Graphviz DOT + inline HTML SVG | Graphviz DOT artifact (`dependency_graph.dot`) + JSON graph |
+| Dependency graph | Graphviz DOT + inline HTML SVG | Graphviz DOT artifact (`dependency_graph.dot`) |
 | Severity / CI gate | `--fail-on` severity | risk levels + `--fail-on-risk` + `--fail-on-manual` |
-| Constant propagation (`TBL = "..."; spark.table(TBL)`) | Yes | Not yet; DataFrame-variable tracking only |
+| Constant propagation (`TBL = "..."; spark.table(TBL)`) | Yes | Simple same-scope Python string constants + DataFrame tracking |
 | Job/file mapping (`databricks.yml` -> jobs) | Yes | Scans `databricks.yml` for table refs; no job rollup yet |
 | Safe code edits | No | Yes: rename table/column, backup + restore, atomic write, concurrency check |
-| Auto edit safety | N/A | conservative: short names manual, comments manual, source-alias manual |
+| Auto edit safety | N/A | conservative: ambiguous short names, comments, and unrelated source aliases stay manual |
 | Drop-column remediation | reports | reports; code edits intentionally manual |
 | Generated SQL runbook | No | `00`–`06` + rollback + rebuild + grants + lineage |
 | Delta column-mapping / rebuild fallback | detection | generates in-place vs rebuild + `DEEP CLONE` backup |
@@ -404,21 +450,20 @@ independent. Both projects are MIT licensed.
 
 ## Limitations
 
-* Matching is heuristic, not a full SQL parser. Dynamic table names, variables,
-  templating, and generated code may be missed or misclassified. Simple string
-  constants used as table names (`TBL = "main.sales.orders"; spark.table(TBL)`) are
-  not resolved yet.
+* Matching is heuristic, not a full SQL parser. Runtime table-name expressions,
+  imported constants, templating logic, and generated code may be missed or
+  misclassified. Simple same-scope Python string constants/f-strings are supported;
+  scanned code is never executed.
 * `{catalog}` / `{schema}` template parts in scanned SQL are matched conservatively:
   they match real catalog/schema values, but this analyzer does not read job
   parameters to resolve them. Pass `table=actual_catalog.actual_schema.actual_table`
   (or `default_catalog` / `default_schema` for short table names). Generated SQL uses
   real table names, not `{}`. For `rename_table`, `{}` catalog/schema prefixes in
   scanned code are preserved and only the table identifier is renamed; review anyway.
-* Python/Scala DataFrame lineage is tracked only within a statement, a function/class
-  scope, or (for notebooks) a cell and its earlier cells. Values passed across modules,
-  returned from helper functions, or built dynamically are not resolved. The analyzer
-  still reports those string literals, but marks them manual when it cannot tie them to
-  the target table.
+* Python DataFrame provenance is tracked in source order within function/module
+  scopes and notebook cells. Joins, branch-dependent assignments, helper return values,
+  imported variables, and explicit output-contract changes may be unresolved and stay
+  manual. Scala/R do not have equivalent AST-based DataFrame provenance.
 * SQL dialect coverage is focused on Spark SQL / Databricks SQL. Other dialects may
   produce false positives or misses.
 * The rebuild script cannot reconstruct generated columns, check constraints, row
@@ -443,7 +488,9 @@ python -m pytest tests -q
 
 The test suite covers qualified-name parsing, operation validation, table/column
 scanning, alias-aware column handling, notebook editing, backup/restore, manual
-drop-column behavior, add-column warnings, and metadata-aware script generation.
+drop-column behavior, add-column warnings, metadata-aware script generation, template
+matching, DataFrame receiver tracking, CTEs, combined line previews in both modes,
+concurrent-change refusal, and the absence of HTML output.
 
 The example repository under `examples/repo` contains SQL, a notebook, a Databricks
 Python file, a config file, and deliberately unrelated lookalike names.

@@ -174,13 +174,23 @@ report = run_impact_analysis(
 
 # COMMAND ----------
 
-print(report.to_markdown())
-
+rows = report.impact_rows()
 try:
-    displayHTML(report.to_html())
+    native_display = display
 except NameError:
-    # Running as a plain Python script outside a notebook.
-    print("HTML report:", report.artifacts.get("html", ""))
+    native_display = None
+if rows and callable(native_display):
+    # Native Databricks results table, not a generated HTML report.
+    native_display(spark.createDataFrame(
+        rows,
+        schema=(
+            "file_path string, file_name string, before string, after string, "
+            "line_number int, cell string, table string, status string, "
+            "applied boolean, manual_review boolean, note string"
+        ),
+    ))
+else:
+    print(report.to_markdown())
 
 # COMMAND ----------
 
