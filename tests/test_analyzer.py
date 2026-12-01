@@ -1,4 +1,4 @@
-﻿import json
+import json
 from pathlib import Path
 
 import pytest
@@ -644,3 +644,58 @@ def test_dependency_dot_artifact_is_written(tmp_path):
     assert "main.sales.orders" in dot
     assert "q.sql" in dot
     assert "->" in dot
+
+def test_template_catalog_schema_and_table_name_scan(tmp_path):
+    repo = tmp_path / "repo"
+    write(
+        repo / "q.sql",
+        "INSERT INTO {outcatalog}.{schema}.hospital_encounter (amount)\nSELECT 1;\n",
+    )
+    report = run(
+        repo,
+        "outcatalog.schema.hospital_encounter",
+        {"kind": "rename_column", "column": "amount", "new_column": "order_amount"},
+    )
+    assert len(report.matches) == 1
+    assert report.matches[0].matched == "amount"
+    assert report.matches[0].replacement == "order_amount"
+    assert report.matches[0].auto_fixable is True
+
+    target = sia.TableTarget(
+        parts=["outcatalog", "schema", "hospital_encounter"],
+        original="outcatalog.schema.hospital_encounter",
+    )
+    unit = sia.FileUnit(
+        index=0,
+        unit_id=None,
+        text="INSERT INTO {outcatalog}.{schema}.hospital_encounter SELECT 1",
+        language="sql",
+    )
+    table_matches = sia.scan_table_refs(unit, target)
+    assert table_matches
+    assert table_matches[0]["matched"] == "{outcatalog}.{schema}.hospital_encounter"
+
+
+def test_template_prefix_preserved_on_rename_table():
+    replacement = sia._table_replacement(
+        "{outcatalog}.{schema}.hospital_encounter",
+        ["{outcatalog}", "{schema}", "hospital_encounter"],
+        ["outcatalog", "schema", "hospital_encounter_v2"],
+    )
+    assert replacement == "{outcatalog}.{schema}.hospital_encounter_v2"
+
+
+def test_default_catalog_and_schema_for_short_table(tmp_path):
+    repo = tmp_path / "repo"
+    write(repo / "q.sql", "SELECT amount FROM hospital_encounter;\n")
+    report = sia.run_impact_analysis(
+        repo_path=str(repo),
+        table="hospital_encounter",
+        operations=[{"kind": "rename_column", "column": "amount", "new_column": "order_amount"}],
+        output_dir=str(tmp_path / "out"),
+        include_lineage=False,
+        default_catalog="outcatalog",
+        default_schema="schema",
+        verbose=False,
+    )
+    assert report.table == "outcatalog.schema.hospital_encounter"

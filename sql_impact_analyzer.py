@@ -75,7 +75,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -549,7 +549,14 @@ def unquote_identifier(name: str) -> str:
         s = s[1:-1]
         if s and s[0] in ("`", '"'):
             s = s.replace(s[0] * 2, s[0])
+    if len(s) >= 2 and s[0] == "{" and s[-1] == "}":
+        s = s[1:-1].strip()
     return s
+
+
+def _is_template_part(part: str) -> bool:
+    s = str(part).strip()
+    return len(s) >= 2 and s[0] == "{" and s[-1] == "}"
 
 
 def quote_identifier(name: str) -> str:
@@ -567,12 +574,24 @@ def sql_string(value: Optional[str]) -> str:
 
 
 def suffix_match(ref_parts: Sequence[str], target_parts: Sequence[str]) -> bool:
-    """True when ref_parts is a suffix of target_parts (case-insensitive)."""
+    """True when ref_parts is a suffix of target_parts (case-insensitive).
+
+    `{catalog}` / `{schema}` template parts in scanned SQL match any real
+    catalog/schema value. The table name itself must still match. This does
+    not resolve job parameters; `target_parts` must contain real values.
+    """
     if not ref_parts or len(ref_parts) > len(target_parts):
         return False
     ref = [unquote_identifier(p).lower() for p in ref_parts]
     target = [unquote_identifier(p).lower() for p in target_parts]
-    return target[-len(ref):] == ref
+    offset = len(target) - len(ref)
+    for index, part in enumerate(ref):
+        # Only allow template wildcards for catalog/schema, not the table name.
+        if index < len(ref) - 1 and _is_template_part(ref_parts[index]):
+            continue
+        if part != target[offset + index]:
+            return False
+    return True
 
 
 def normalize_path(path: str) -> str:
@@ -858,27 +877,36 @@ def get_spark_session(spark: Any = None) -> Any:
         return None
 
 
-def qualify_target(target: TableTarget, spark: Any = None) -> TableTarget:
-    """Best-effort fully-qualified target using the active session context."""
+def qualify_target(
+    target: TableTarget,
+    spark: Any = None,
+    default_catalog: Optional[str] = None,
+    default_schema: Optional[str] = None,
+) -> TableTarget:
+    """Best-effort fully-qualified target using explicit values or session context."""
     if len(target.parts) == 3:
         return target
     session = get_spark_session(spark)
     parts = list(target.parts)
+    catalog = default_catalog or None
+    database = default_schema or None
     if session is not None:
-        try:
-            catalog = session.catalog.currentCatalog()
-        except Exception:
-            catalog = None
-        try:
-            database = session.catalog.currentDatabase()
-        except Exception:
-            database = None
-        if len(parts) == 2 and catalog:
-            parts = [catalog] + parts
-        elif len(parts) == 1 and catalog and database:
-            parts = [catalog, database] + parts
-        elif len(parts) == 1 and database and not catalog:
-            parts = [database] + parts
+        if not catalog:
+            try:
+                catalog = session.catalog.currentCatalog()
+            except Exception:
+                catalog = None
+        if not database:
+            try:
+                database = session.catalog.currentDatabase()
+            except Exception:
+                database = None
+    if len(parts) == 2 and catalog:
+        parts = [catalog] + parts
+    elif len(parts) == 1 and catalog and database:
+        parts = [catalog, database] + parts
+    elif len(parts) == 1 and database and not catalog:
+        parts = [database] + parts
     return TableTarget(parts=parts, original=target.original)
 
 
@@ -1451,12 +1479,12 @@ LIMIT 50;""".format(name, lookback_days, sql_string("%" + name.lower() + "%")),
 # Scanner: table references
 # ---------------------------------------------------------------------------
 
-_QPART = r"(?:`[^`\n]+`|[A-Za-z_][A-Za-z0-9_$]*)"
+_QPART = r"(?:`[^`\n]+`|\{[A-Za-z_][A-Za-z0-9_$]*\}|[A-Za-z_][A-Za-z0-9_$]*)"
 QNAME_RE = re.compile(
     r"(?<![\w$`])"
-    r"(?:`[^`\n]+`|[A-Za-z_][A-Za-z0-9_$]*)"
-    r"(?:\s*\.\s*(?:`[^`\n]+`|[A-Za-z_][A-Za-z0-9_$]*)){0,2}"
-    r"(?![\w$`])"
+    + _QPART
+    + r"(?:\s*\.\s*" + _QPART + r"){0,2}"
+    + r"(?![\w$`])"
 )
 
 TRIPLE_STRING_RE = re.compile(r"(?s)(?P<q>'''|\"\"\")(?P<body>.*?)(?P=q)")
@@ -1810,9 +1838,26 @@ def _config_string_refs(text: str) -> List[Tuple[int, int, str]]:
             offset = match.start("value") + raw_value.find(value)
         else:
             offset = match.start("value")
-        if value and not any(c in value for c in "{}*$"):
+        if value and not any(c in value for c in "*$"):
             refs.append((offset, offset + len(value), value))
     return refs
+
+
+def _qualified_prefix(raw: str) -> str:
+    """Return the catalog/schema prefix before the final table identifier."""
+    in_backtick = False
+    brace_depth = 0
+    last_dot = -1
+    for index, ch in enumerate(raw):
+        if ch == "`":
+            in_backtick = not in_backtick
+        elif not in_backtick and ch == "{":
+            brace_depth += 1
+        elif not in_backtick and ch == "}":
+            brace_depth = max(0, brace_depth - 1)
+        elif ch == "." and not in_backtick and brace_depth == 0:
+            last_dot = index
+    return raw[: last_dot + 1] if last_dot >= 0 else ""
 
 
 def _table_replacement(
@@ -1822,6 +1867,15 @@ def _table_replacement(
         use_parts = list(new_parts)
     else:
         use_parts = list(new_parts[-len(ref_parts):])
+
+    # If catalog/schema are `{}` job parameters in scanned SQL, preserve them
+    # and replace only the table identifier. This keeps templated repos working.
+    if any(_is_template_part(part) for part in ref_parts[:-1]):
+        new_table = use_parts[-1]
+        if not SIMPLE_IDENT_RE.match(new_table):
+            new_table = quote_identifier(new_table)
+        return _qualified_prefix(ref_text) + new_table
+
     quoted = "`" in ref_text or '"' in ref_text
     if quoted:
         return ".".join(quote_identifier(p) for p in use_parts)
@@ -5161,6 +5215,8 @@ def run_impact_analysis(
     include_query_history: Any = False,
     lookback_days: int = 30,
     max_depth: int = 3,
+    default_catalog: Optional[str] = None,
+    default_schema: Optional[str] = None,
     include_extensions: Sequence[str] = SUPPORTED_EXTENSIONS,
     exclude_dirs: Sequence[str] = DEFAULT_EXCLUDE_DIRS,
     max_file_size: int = 5_000_000,
@@ -5178,6 +5234,10 @@ def run_impact_analysis(
         Python process running on the cluster.
     table:
         table, schema.table, or catalog.schema.table.
+    default_catalog / default_schema:
+        Optional values used when `table` is short. Explicit `table` values win.
+        Scanned SQL `{catalog}` / `{schema}` template parts still require real
+        values for generated SQL; pass `table=catalog.schema.table`.
     operations:
         Dict or list of dicts. Supported kinds: rename_table, add_column,
         drop_column, rename_column. See module docstring.
@@ -5215,7 +5275,12 @@ def run_impact_analysis(
         parts=split_qualified_name(table),
         original=str(table).strip(),
     )
-    target = qualify_target(target, session)
+    target = qualify_target(
+        target,
+        session,
+        default_catalog=default_catalog,
+        default_schema=default_schema,
+    )
     rename_table_op = next((op for op in ops if op.kind == "rename_table"), None)
     new_table_parts: Optional[List[str]] = None
     if rename_table_op and rename_table_op.new_name:
@@ -5223,7 +5288,12 @@ def run_impact_analysis(
             parts=split_qualified_name(rename_table_op.new_name),
             original=rename_table_op.new_name,
         )
-        new_target = qualify_target(new_target, session)
+        new_target = qualify_target(
+            new_target,
+            session,
+            default_catalog=default_catalog,
+            default_schema=default_schema,
+        )
         if len(new_target.parts) < len(target.parts):
             # Resolve a short new name against the target's catalog/schema, not
             # against whatever the current session happens to point at.
@@ -5370,6 +5440,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--repo-path", required=True, help="Repository / Workspace / DBFS path")
     parser.add_argument("--table", required=True, help="table, schema.table or catalog.schema.table")
+    parser.add_argument("--default-catalog", default=None, help="Catalog used when --table is short")
+    parser.add_argument("--default-schema", default=None, help="Schema used when --table is short")
     parser.add_argument(
         "--operation",
         choices=["rename_table", "add_column", "drop_column", "rename_column"],
@@ -5460,6 +5532,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             include_query_history=args.include_query_history,
             lookback_days=args.lookback_days,
             max_depth=args.max_depth,
+            default_catalog=args.default_catalog,
+            default_schema=args.default_schema,
             include_extensions=include,
             exclude_dirs=exclude,
             max_file_size=args.max_file_size,

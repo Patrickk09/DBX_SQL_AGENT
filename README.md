@@ -149,6 +149,8 @@ Useful flags:
 | --- | --- |
 | `--apply` | Write auto-fixable changes after backing up files. |
 | `--output-dir PATH` | Override the default `_sql_impact/<timestamp>` output folder. |
+| `--default-catalog` | Catalog used when `--table` is short. |
+| `--default-schema` | Schema used when `--table` is short. |
 | `--no-lineage` | Skip Unity Catalog lineage queries. |
 | `--include-query-history` | Also query `system.query.history`. |
 | `--lookback-days N` | Lineage lookback window (default 30). |
@@ -225,8 +227,9 @@ Set `repo_path` to the code repo and `tool_path` to
 ### Running as a Databricks job
 
 Create a job with a **Notebook** task pointing at `databricks_impact_analysis.py`, then
-pass the widget names as task parameters: `repo_path`, `tool_path`, `table`,
-`operation`, `new_table`, `column`, `new_column`, `data_type`, `apply`, `output_dir`,
+pass the widget names as task parameters: `repo_path`, `tool_path`,
+`default_catalog`, `default_schema`, `table`, `operation`, `new_table`, `column`,
+`new_column`, `data_type`, `apply`, `output_dir`,
 `include_lineage`, `include_query_history`, `lookback_days`, `max_depth`,
 `strict_short_names`, `scan_all_files`, and `fail_on_risk`.
 
@@ -405,6 +408,12 @@ independent. Both projects are MIT licensed.
   templating, and generated code may be missed or misclassified. Simple string
   constants used as table names (`TBL = "main.sales.orders"; spark.table(TBL)`) are
   not resolved yet.
+* `{catalog}` / `{schema}` template parts in scanned SQL are matched conservatively:
+  they match real catalog/schema values, but this analyzer does not read job
+  parameters to resolve them. Pass `table=actual_catalog.actual_schema.actual_table`
+  (or `default_catalog` / `default_schema` for short table names). Generated SQL uses
+  real table names, not `{}`. For `rename_table`, `{}` catalog/schema prefixes in
+  scanned code are preserved and only the table identifier is renamed; review anyway.
 * Python/Scala DataFrame lineage is tracked only within a statement, a function/class
   scope, or (for notebooks) a cell and its earlier cells. Values passed across modules,
   returned from helper functions, or built dynamically are not resolved. The analyzer

@@ -39,6 +39,8 @@ dbutils.widgets.text("repo_path", "", "1. Repository path to scan")
 dbutils.widgets.text(
     "tool_path", "", "1b. Tool folder (blank = repo_path)"
 )
+dbutils.widgets.text("default_catalog", "", "1c. Default catalog (optional)")
+dbutils.widgets.text("default_schema", "", "1d. Default schema (optional)")
 dbutils.widgets.text("table", "", "2. Target table (catalog.schema.table)")
 dbutils.widgets.dropdown(
     "operation",
@@ -72,6 +74,8 @@ dbutils.widgets.dropdown(
 
 repo_path = dbutils.widgets.get("repo_path").strip()
 tool_path = dbutils.widgets.get("tool_path").strip()
+default_catalog = dbutils.widgets.get("default_catalog").strip()
+default_schema = dbutils.widgets.get("default_schema").strip()
 table = dbutils.widgets.get("table").strip()
 operation = dbutils.widgets.get("operation").strip()
 new_table = dbutils.widgets.get("new_table").strip()
@@ -156,6 +160,8 @@ report = run_impact_analysis(
     include_query_history=include_query_history,
     lookback_days=lookback_days,
     max_depth=max_depth,
+    default_catalog=default_catalog or None,
+    default_schema=default_schema or None,
     strict_short_names=strict_short_names,
     scan_all_files_for_columns=scan_all_files,
     verbose=True,
