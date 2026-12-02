@@ -10,7 +10,14 @@
 # MAGIC 3. Fill in the remaining widgets and run once with **apply = false**.
 # MAGIC 4. Review the report. Re-run with **apply = true** only when the proposed
 # MAGIC    changes look correct.
-# MAGIC 5. Review and run the generated SQL scripts in numeric order.
+# MAGIC 5. Optional: set **reports_needed = true** to generate report/SQL files.
+# MAGIC    Set `output_dir` to `docs/reports` or another report folder.
+# MAGIC    Review the migration runbook before running any SQL.
+# MAGIC
+# MAGIC After changing apply, rerun the analysis cell: it rereads the current
+# MAGIC widgets and reloads the analyzer, rather than using stale values/code.
+# MAGIC With reports off, code safety backups are kept outside the source repo
+# MAGIC on temporary driver storage; the printed path can be copied to durable storage.
 # MAGIC
 # MAGIC Keeping the tool in a separate `tool_path` avoids scanning the analyzer's
 # MAGIC own documentation. The analyzer never creates a Spark session. Attach this
@@ -19,7 +26,7 @@
 # MAGIC
 # MAGIC This notebook can also run as a Databricks **Notebook task**. Pass the
 # MAGIC widget names as job parameters. Use `apply = false` for scheduled scans and
-# MAGIC set `output_dir` to a Unity Catalog volume (for example
+# MAGIC enable `reports_needed` and set `output_dir` to a Unity Catalog volume (for example
 # MAGIC `/Volumes/main/ops/sql_impact`) so the reports survive the job cluster.
 
 # COMMAND ----------
@@ -30,6 +37,7 @@
 # COMMAND ----------
 
 import json
+import importlib
 import os
 import sys
 
@@ -53,7 +61,8 @@ dbutils.widgets.text("column", "", "4b. Column name (column operations)")
 dbutils.widgets.text("new_column", "", "4c. New column name (rename_column)")
 dbutils.widgets.text("data_type", "", "4d. Data type (add_column), e.g. DECIMAL(18,2)")
 dbutils.widgets.dropdown("apply", "false", ["false", "true"], "5. Apply code changes")
-dbutils.widgets.text("output_dir", "", "6. Output directory (blank = repo/_sql_impact/<timestamp>)")
+dbutils.widgets.dropdown("reports_needed", "false", ["false", "true"], "6. Reports needed? (CSV/JSON/SQL files)")
+dbutils.widgets.text("output_dir", "", "6b. Report folder (used only when reports_needed=true)")
 dbutils.widgets.dropdown("include_lineage", "true", ["true", "false"], "7. Unity Catalog lineage")
 dbutils.widgets.dropdown(
     "include_query_history", "false", ["false", "true"], "8. Include query history"
@@ -72,100 +81,80 @@ dbutils.widgets.dropdown(
 
 # COMMAND ----------
 
-repo_path = dbutils.widgets.get("repo_path").strip()
-tool_path = dbutils.widgets.get("tool_path").strip()
-default_catalog = dbutils.widgets.get("default_catalog").strip()
-default_schema = dbutils.widgets.get("default_schema").strip()
-table = dbutils.widgets.get("table").strip()
-operation = dbutils.widgets.get("operation").strip()
-new_table = dbutils.widgets.get("new_table").strip()
-column = dbutils.widgets.get("column").strip()
-new_column = dbutils.widgets.get("new_column").strip()
-data_type = dbutils.widgets.get("data_type").strip()
-apply_changes = dbutils.widgets.get("apply").strip().lower() == "true"
-output_dir = dbutils.widgets.get("output_dir").strip()
-include_lineage = dbutils.widgets.get("include_lineage").strip().lower() == "true"
-include_query_history = (
-    dbutils.widgets.get("include_query_history").strip().lower() == "true"
-)
-lookback_days = int(dbutils.widgets.get("lookback_days").strip() or "30")
-strict_short_names = (
-    dbutils.widgets.get("strict_short_names").strip().lower() == "true"
-)
-scan_all_files = dbutils.widgets.get("scan_all_files").strip().lower() == "true"
-try:
-    max_depth = int(dbutils.widgets.get("max_depth").strip() or "3")
-except ValueError:
-    raise ValueError("max_depth must be an integer.")
-fail_on_risk = dbutils.widgets.get("fail_on_risk").strip().lower()
-
-if not repo_path:
-    raise ValueError("Set the 'repo_path' widget to the Repo or Workspace folder to scan.")
-if not table:
-    raise ValueError("Set the 'table' widget to the target table name.")
-if tool_path and not os.path.isdir(tool_path):
-    raise ValueError("The 'tool_path' folder does not exist: {0}".format(tool_path))
-
-if operation == "rename_table":
-    if not new_table:
-        raise ValueError("Set the 'new_table' widget for rename_table.")
-    operations = [{"kind": "rename_table", "new_name": new_table}]
-elif operation == "rename_column":
-    if not column or not new_column:
-        raise ValueError("Set 'column' and 'new_column' for rename_column.")
-    operations = [
-        {"kind": "rename_column", "column": column, "new_column": new_column}
-    ]
-elif operation == "add_column":
-    if not column or not data_type:
-        raise ValueError("Set 'column' and 'data_type' for add_column.")
-    operations = [
-        {"kind": "add_column", "column": column, "data_type": data_type}
-    ]
-elif operation == "drop_column":
-    if not column:
-        raise ValueError("Set the 'column' widget for drop_column.")
-    operations = [{"kind": "drop_column", "column": column}]
-else:
-    raise ValueError("Unsupported operation: {0}".format(operation))
+def _request_from_widgets():
+    """Read CURRENT values each time the analysis cell is run."""
+    get = lambda name: dbutils.widgets.get(name).strip()
+    repo_path, table = get("repo_path"), get("table")
+    if not repo_path or not table:
+        raise ValueError("Set repo_path and table before running analysis.")
+    operation = get("operation")
+    if operation == "rename_table":
+        op = {"kind": operation, "new_name": get("new_table")}
+        if not op["new_name"]:
+            raise ValueError("Set new_table for rename_table.")
+    else:
+        op = {"kind": operation, "column": get("column")}
+        if not op["column"]:
+            raise ValueError("Set column for this operation.")
+        if operation == "rename_column":
+            op["new_column"] = get("new_column")
+            if not op["new_column"]:
+                raise ValueError("Set new_column for rename_column.")
+        elif operation == "add_column":
+            op["data_type"] = get("data_type")
+            if not op["data_type"]:
+                raise ValueError("Set data_type for add_column.")
+        elif operation != "drop_column":
+            raise ValueError("Unsupported operation: " + operation)
+    return {
+        "repo_path": repo_path, "table": table, "operations": [op],
+        "apply": get("apply").lower() == "true",
+        "reports_needed": get("reports_needed").lower() == "true",
+        "output_dir": get("output_dir") or None,
+        "default_catalog": get("default_catalog") or None,
+        "default_schema": get("default_schema") or None,
+        "include_lineage": get("include_lineage").lower() == "true",
+        "include_query_history": get("include_query_history").lower() == "true",
+        "lookback_days": int(get("lookback_days") or "30"),
+        "max_depth": int(get("max_depth") or "3"),
+        "strict_short_names": get("strict_short_names").lower() == "true",
+        "scan_all_files_for_columns": get("scan_all_files").lower() == "true",
+    }, get("tool_path"), get("fail_on_risk").lower()
 
 # COMMAND ----------
 
-# Make the analyzer importable. By default the tool lives next to the code it
-# scans. Set the optional tool_path widget to keep the analyzer in a separate
-# folder, so it never appears in its own scan results.
-import_root = tool_path or repo_path
-if import_root not in sys.path:
+def _load_analyzer(tool_path, repo_path):
+    import_root = tool_path or repo_path
+    if tool_path and not os.path.isdir(tool_path):
+        raise ValueError("The tool_path folder does not exist: " + tool_path)
+    if tool_path and not os.path.isfile(os.path.join(tool_path, "sql_impact_analyzer.py")):
+        raise ImportError("tool_path must contain the regular Python file sql_impact_analyzer.py: " + tool_path)
+    while import_root in sys.path:
+        sys.path.remove(import_root)
     sys.path.insert(0, import_root)
-
-try:
-    from sql_impact_analyzer import risk_meets_threshold, run_impact_analysis
-except ImportError as exc:
-    raise ImportError(
-        "Could not import sql_impact_analyzer from {0!r}. "
-        "Put sql_impact_analyzer.py in that folder (or set the 'tool_path' "
-        "widget) and re-run. Original error: {1}".format(import_root, exc)
-    )
+    importlib.invalidate_caches()
+    try:
+        module = importlib.import_module("sql_impact_analyzer")
+        module = importlib.reload(module)
+    except ImportError as exc:
+        raise ImportError(
+            "Put sql_impact_analyzer.py in {0!r}, or set tool_path to its folder. {1}".format(import_root, exc)
+        ) from exc
+    if not hasattr(module.ImpactReport, "review_summary"):
+        raise ImportError("The analyzer is too old. Replace BOTH .py files with version 1.5.0 or newer.")
+    return module
 
 # COMMAND ----------
 
-report = run_impact_analysis(
-    repo_path=repo_path,
-    table=table,
-    operations=operations,
-    apply=apply_changes,
-    output_dir=output_dir or None,
-    spark=spark,
-    include_lineage=include_lineage,
-    include_query_history=include_query_history,
-    lookback_days=lookback_days,
-    max_depth=max_depth,
-    default_catalog=default_catalog or None,
-    default_schema=default_schema or None,
-    strict_short_names=strict_short_names,
-    scan_all_files_for_columns=scan_all_files,
-    verbose=True,
-)
+# Always refresh widgets AND the imported module here, even if only this cell
+# is rerun after changing apply=false to apply=true.
+request, tool_path, fail_on_risk = _request_from_widgets()
+analyzer = _load_analyzer(tool_path, request["repo_path"])
+apply_changes = request["apply"]
+print("Analyzer", analyzer.__version__, "from", analyzer.__file__)
+print("Current apply =", apply_changes, "| reports_needed =", request["reports_needed"],
+      "| strict_short_names =", request["strict_short_names"])
+report = analyzer.run_impact_analysis(**request, spark=spark, verbose=True)
 
 # COMMAND ----------
 
@@ -186,7 +175,7 @@ if rows and callable(native_display):
         schema=(
             "file_path string, file_name string, before string, after string, "
             "line_number int, cell string, table string, status string, "
-            "applied boolean, manual_review boolean, note string"
+            "applied boolean, manual_review boolean, review_reason string, action string, note string"
         ),
     ))
 else:
@@ -199,26 +188,29 @@ print(json.dumps(summary, indent=2, default=str))
 
 if report.applied:
     print(
-        "SUCCESS: updated {0} file(s) and {1} reference(s).".format(
-            report.applied_files, report.applied_matches
+        "{0}: updated {1} file(s) and {2} reference(s).".format(
+            "PARTIAL UPDATE" if report.errors or summary["pending_auto_matches"] else "SUCCESS",
+            report.applied_files, report.applied_matches,
         )
     )
-    if report.remaining_matches:
+    if summary["manual_review"]:
         print(
             "MANUAL FOLLOW-UP: {0} reference(s) still need review.".format(
-                report.remaining_matches
+                summary["manual_review"]
             )
         )
 elif apply_changes:
-    print(
-        "No automatic edits were available; {0} reference(s) need manual review.".format(
-            report.remaining_matches
-        )
-    )
+    print("Files updated:", report.applied_files, "| manual:", summary["manual_review"],
+          "| automatic edits not applied:", summary["pending_auto_matches"])
 else:
     print("DRY RUN: no files were modified. Review the report, then set apply = true.")
 
-print("Output directory:", report.output_dir)
+for item in report.review_summary():
+    print(item["reason"], ":", item["count"], "-", item["action"])
+if report.reports_needed:
+    print("Reports directory:", report.output_dir)
+else:
+    print("Reports disabled. The impact table above is available without generating report/SQL files.")
 for name, path in report.scripts.items():
     print("  {0}: {1}".format(name, path))
 if report.backup_root:
@@ -228,7 +220,13 @@ if report.restore_script:
 if report.artifacts.get("dot"):
     print("Dependency graph:", report.artifacts["dot"])
 
-if fail_on_risk and risk_meets_threshold(report.risk_level, fail_on_risk):
+if report.errors:
+    raise RuntimeError("Analysis/write errors: " + "; ".join(report.errors))
+if apply_changes and report.matches and not report.summary()["auto_fixable"] and any(
+    op.kind.startswith("rename_") for op in report.operations
+):
+    raise RuntimeError("No rename was applied. See review_reason/action above; apply=true cannot force ambiguous changes.")
+if fail_on_risk and analyzer.risk_meets_threshold(report.risk_level, fail_on_risk):
     raise RuntimeError(
         "fail_on_risk: risk level {0} meets threshold {1}".format(
             report.risk_level, fail_on_risk

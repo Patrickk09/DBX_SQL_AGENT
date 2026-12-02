@@ -20,6 +20,7 @@ def run(repo: Path, table: str, operations, **kwargs):
         operations=operations,
         output_dir=str(out),
         include_lineage=False,
+        reports_needed=kwargs.pop("reports_needed", True),
         verbose=False,
         **kwargs
     )

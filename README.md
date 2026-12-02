@@ -3,8 +3,8 @@
 **DBX SQL Agent** is a single-file Python tool for planning a Databricks table schema
 change. It scans a repository for references it can resolve to a table or column, shows
 the exact lines that would change, optionally rewrites safe table/column renames, and
-generates a runnable migration runbook (backup, ALTER, rebuild fallback, validation,
-rollback, grants).
+can optionally generate a migration runbook (backup, ALTER, rebuild fallback,
+validation, rollback, grants).
 
 It is distributed as `sql_impact_analyzer.py`, can run on a local machine, in a
 Databricks notebook, or as a Databricks job, has no mandatory third-party
@@ -29,15 +29,20 @@ and Unity Catalog lineage.
    names, partition/clustering columns, missing column mapping, and stale DDL.
 6. Optionally queries `system.access.table_lineage`, `system.access.column_lineage`,
    and `system.query.history` for impact outside the repository.
-7. Produces a native Databricks results table, CSV line-impact table, Markdown report,
-   JSON manifest, reference CSV, unified diff, and SQL migration scripts. No HTML reports.
+7. Always provides an in-memory impact table. CSV/JSON/Markdown reports and migration
+   scripts are optional (`reports_needed=true`). No HTML reports.
 
 ## Safety model
 
 * **Dry run by default.** Source files are not modified unless `apply=True` / `--apply`
-  is passed. Reports and SQL scripts are written in both modes; live SQL is never run.
-* **Backups before writes.** Every modified file is copied to `code_backup/`, and a
-  `restore_code.py` script is generated.
+  is passed. Live SQL is never run.
+* **Reports off by default.** No report folder, docs, or SQL scripts are created unless
+  `reports_needed=True` / `--reports-needed` is selected. `output_dir` is ignored when off.
+* **Backups before writes.** Every modified file is backed up and a `restore_code.py`
+  script is generated. With reports off, these safety backups are outside the source
+  repo, on temporary driver storage (the path is printed). Copy them to durable storage
+  before cluster termination if needed. With reports on, backups are inside the chosen
+  output directory, in a unique `code_backup/<run>/` folder.
 * **Atomic writes.** Files are written through a temporary file and renamed.
 * **Concurrent-change check.** Before writing, the analyzer re-reads the file and
   refuses to overwrite it if it changed after the scan.
@@ -96,6 +101,17 @@ python sql_impact_analyzer.py \
   --apply
 ```
 
+To save reports and SQL scripts as well:
+
+```bash
+dbx-sql-agent --repo-path ./my-repo --table main.sales.orders \
+  --operation rename_column --column amount --new-column order_amount \
+  --reports-needed --output-dir docs/reports
+```
+
+Without `--reports-needed`, use `--print-report` or `--json` to inspect the preview
+in the terminal without creating documentation files.
+
 Rename a table:
 
 ```bash
@@ -150,7 +166,8 @@ Useful flags:
 | Flag | Purpose |
 | --- | --- |
 | `--apply` | Write auto-fixable changes after backing up files. |
-| `--output-dir PATH` | Override the default `_sql_impact/<timestamp>` output folder. |
+| `--reports-needed` | Opt in to report and SQL-script files (off by default). |
+| `--output-dir PATH` | Used only with reports enabled. Relative paths, e.g. `docs/reports`, are relative to the scanned repo. |
 | `--default-catalog` | Catalog used when `--table` is short. |
 | `--default-schema` | Schema used when `--table` is short. |
 | `--no-lineage` | Skip Unity Catalog lineage queries. |
@@ -182,6 +199,7 @@ report = run_impact_analysis(
         {"kind": "rename_column", "column": "amount", "new_column": "order_amount"}
     ],
     apply=False,          # dry run first
+    reports_needed=False, # table only; no report/SQL files
     include_lineage=True,
 )
 
@@ -198,6 +216,11 @@ A ready-to-run notebook driver is included as `databricks_impact_analysis.py`. I
 into the Repo and attach it to a cluster. It creates widgets for the repo path, optional
 tool folder, table, operation, apply flag, output folder, lineage options (including
 transitive depth), and an optional `fail_on_risk` gate.
+
+The analysis cell rereads widget values and reloads `sql_impact_analyzer.py` on
+**every run**. After switching `apply=false` to `apply=true`, rerunning that cell
+uses the new value rather than a stale variable. The loaded version/path and
+effective `apply`, `reports_needed`, and strict-mode settings are printed.
 
 ### Workspace layout
 
@@ -232,14 +255,14 @@ Set `repo_path` to the code repo and `tool_path` to
 Create a job with a **Notebook** task pointing at `databricks_impact_analysis.py`, then
 pass the widget names as task parameters: `repo_path`, `tool_path`,
 `default_catalog`, `default_schema`, `table`, `operation`, `new_table`, `column`,
-`new_column`, `data_type`, `apply`, `output_dir`,
+`new_column`, `data_type`, `apply`, `reports_needed`, `output_dir`,
 `include_lineage`, `include_query_history`, `lookback_days`, `max_depth`,
 `strict_short_names`, `scan_all_files`, and `fail_on_risk`.
 
 * Use `apply = false` for scheduled or automated scans. A job runs against a checkout,
   so code edits made with `apply = true` may not be committed back to Git. Run
   `apply = true` from an interactive Repo session and commit the result.
-* Set `output_dir` to a Unity Catalog volume (for example
+* Enable `reports_needed=true` and set `output_dir` to a Unity Catalog volume (for example
   `/Volumes/main/ops/sql_impact/<run-id>`) if you want reports to survive the job
   cluster. The job identity needs `USE CATALOG`, `USE SCHEMA`, and `WRITE VOLUME` (or
   ownership) on the volume.
@@ -251,19 +274,29 @@ pass the widget names as task parameters: `repo_path`, `tool_path`,
 
 ### Do I need a volume?
 
-Not for the analysis itself. The analyzer writes only small report, script, diff, and
-code-backup files. By default they go to `<repo>/_sql_impact/<timestamp>/`, and the
-folder is excluded from later scans. A volume is useful only when the repo is read-only,
+Not for the analysis itself. Reports are disabled by default. When enabled, small
+report/script/diff files go to `<repo>/_sql_impact/<timestamp>/` unless overridden.
+A volume is useful when the repo is read-only,
 when a job checkout is ephemeral, or when you want a stable artifact location across
 runs.
 
-The generated `01_backup.sql` uses `DEEP CLONE` to create a backup **table** in Unity
+With reports enabled, generated `01_backup.sql` uses `DEEP CLONE` to create a backup **table** in Unity
 Catalog, not a volume. The data backup does not need a volume.
 
 ## Output folder
 
-The default output is `<repo>/_sql_impact/<timestamp>/`. That folder is excluded from
-subsequent scans. If the repo is read-only, a temporary directory is used.
+**`reports_needed=false` (default):** no reports, SQL scripts, or output folder are
+created. The native notebook table and `report.impact_rows()` still work. Source
+updates are independent of report generation. Safety backups are the exception:
+when applying changes, they are created outside the source repo.
+
+**`reports_needed=true`:** output is `<repo>/_sql_impact/<timestamp>/`, or set
+`output_dir="docs/reports"`. If the default repo output is not writable, a temporary
+directory is used. Generated directories have a marker and are excluded from future
+scans, even when reports are later disabled.
+
+The following files are generated **only when reports are enabled**, except the code
+backup and restore script needed for actual writes:
 
 | File | Description |
 | --- | --- |
@@ -283,7 +316,7 @@ subsequent scans. If the repo is read-only, a temporary directory is used.
 | `06_grants.sql` | Re-apply owner/grants after a rebuild. |
 | `lineage_queries.sql` | Manual system-table lineage queries (when lineage is enabled). |
 | `README_MIGRATION.txt` | Short runbook for the generated scripts. |
-| `code_backup/` | Original copies of every modified file. |
+| `code_backup/<run>/` | Original copies of modified files; outside the repo on temporary storage when reports are off. |
 | `restore_code.py` | Copies every backup back to its original location. |
 
 Run the SQL scripts in numeric order. `02_alter_inplace.sql` and
@@ -293,7 +326,8 @@ is for rollback only, not part of a successful forward migration.
 ### Before / after table (both apply modes)
 
 `databricks_impact_analysis.py` displays the following as a native results table.
-The same rows are in `impact_analysis.csv` and `impact_report.json` (`impact_rows`).
+With reports enabled, the same rows are in `impact_analysis.csv` and
+`impact_report.json` (`impact_rows`).
 For Python callers, use `report.impact_rows()`.
 
 | file_path | file_name | before | after | line_number |
@@ -306,6 +340,9 @@ For Python callers, use `report.impact_rows()`.
 * `status` is `planned`, `applied`, `manual_review`, or `not_applied` (write failed),
   with `_with_manual_review` when a line has both automatic and manual references.
   `after` is still a plan if a write failed; check status/errors, not just the preview.
+* `review_reason` and `action` explain why a reference cannot be changed. Summary
+  `pending_auto_matches` counts planned automatic changes separately from
+  `manual_review`; a dry run is **not** automatically manual review.
 * `.py`/`.sql` line numbers refer to the original file. `.ipynb` line numbers are
   cell-local, distinguished by the `cell` column.
 * No HTML renderer or HTML report is included. Use Markdown, CSV, JSON or the native
@@ -327,10 +364,37 @@ Automatic editing now handles more **provable** cases, without a force-replace s
   subscripts (`df["amount"]`), common column expressions/aggregates, and simple table
   string constants/f-strings. Reassignments and notebook cell order are respected.
 * Short table references with explicit matching `USE CATALOG` / `USE SCHEMA` context.
+* Unqualified join columns when exactly one target-derived source can own them and
+  all other source schemas exclude the column. Complete repository `CREATE TABLE`
+  declarations or cached read-only Spark metadata provide this proof. Conflicting
+  declarations, later ALTERs, unavailable schemas, and columns present on multiple
+  sources remain manual. Repository declarations must match the schemas used by the
+  jobs; declaration-based edits are marked medium-confidence and warned about.
+  No job code is executed to discover parameter values.
 
 Keep `strict_short_names=false` for normal template matching. Strict mode deliberately
 leaves unresolved qualifiers manual. Add/drop column query rewrites remain manual:
 choosing a replacement expression or removing a business calculation is not a safe rename.
+
+### If everything says manual review
+
+`apply=true` applies **eligible** renames; it is not a force-replace switch.
+
+1. Check the printed analyzer version/path. Replace both `.py` files and run setup
+   once after pulling a new version; subsequent analysis-cell runs reload the library.
+2. Check the printed current `apply` value. The new driver rereads it on each run.
+3. For `{catalog}.{schema}.table` matching, use `strict_short_names=false`. A previous
+   strict widget selection persists until changed and intentionally blocks unresolved
+   qualifiers.
+4. To replace a column, choose `operation=rename_column` and supply `new_column`.
+   `drop_column` is not a rename and does not automatically rewrite queries.
+5. Check the grouped `review_summary()` or `review_reason`/`action` columns. Unknown
+   join ownership needs a target alias/schema proof; unrelated source columns should
+   not be renamed just because their names match.
+
+An apply request with matched rename references but **zero eligible edits** now
+fails the notebook/CLI rather than looking like a successful update. CLI returns
+`3` for blocked renames and `2` for analysis/write errors.
 
 ## Supported operations
 
@@ -366,6 +430,8 @@ Only the fields relevant to the chosen `kind` are used.
 * The notebook driver's `fail_on_risk` widget raises an error to fail a job when risk
   meets the chosen threshold.
 * `--json` prints the full machine-readable report for downstream tooling.
+* Blocked apply requests fail even without a risk gate; a dry-run preview with
+  eligible changes is not considered a blocked apply.
 
 ## What is detected
 
@@ -491,6 +557,9 @@ scanning, alias-aware column handling, notebook editing, backup/restore, manual
 drop-column behavior, add-column warnings, metadata-aware script generation, template
 matching, DataFrame receiver tracking, CTEs, combined line previews in both modes,
 concurrent-change refusal, and the absence of HTML output.
+It also checks no-file report-off runs, current-widget reads, module reloads,
+per-reason diagnostics, schema-proven join updates, and a 70-reference/36-file
+apply/restore regression fixture.
 
 The example repository under `examples/repo` contains SQL, a notebook, a Databricks
 Python file, a config file, and deliberately unrelated lookalike names.

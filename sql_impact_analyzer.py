@@ -23,8 +23,8 @@ Design rules
 * Code is backed up before any write; a restore script is generated.
 * Renames are auto-edited. Add/drop column impacts are reported, but query
   semantics are not guessed: drop-column code edits are manual by design.
-* Scripts are generated even when Spark metadata is unavailable, with clearly
-  marked TODOs instead of pretending the table shape is known.
+* Report/script generation is opt-in. Enabled scripts contain clearly marked
+  TODOs when Spark metadata is unavailable instead of fabricating a schema.
 * Every network/Spark operation is best-effort. A missing system table or
   permission downgrades the report; it does not crash the run.
 
@@ -76,7 +76,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -118,6 +118,7 @@ DEFAULT_EXCLUDE_DIRS: Tuple[str, ...] = (
     "dist",
     "out",
     "_sql_impact",
+    "code_backup",
     ".sql_impact",
     "sql_impact_output",
     "site-packages",
@@ -349,6 +350,28 @@ class ImpactMatch:
     after: Optional[str] = None
 
     @property
+    def review_reason(self) -> str:
+        if self.auto_fixable:
+            return ""
+        text = self.note.lower()
+        checks = (
+            ("intentionally manual", "drop_column_manual"),
+            ("strict", "strict_short_names"),
+            ("conflicting overlapping", "conflicting_edits"),
+            ("catalog/schema move", "template_move"),
+            ("different source/write table", "other_table"),
+            ("not a target-table alias", "other_table"),
+            ("global scan", "unscoped_scan"),
+            ("comment", "comment"),
+            ("multi-table", "ambiguous_sql_source"),
+            ("not resolved in this query block", "ambiguous_sql_source"),
+            ("could not tie", "unresolved_dataframe"),
+            ("attribute access", "unresolved_dataframe"),
+            ("unqualified table name", "unqualified_table"),
+        )
+        return next((reason for needle, reason in checks if needle in text), "unresolved_reference")
+
+    @property
     def location(self) -> str:
         if self.unit_id:
             return "{0} [{1}]:{2}".format(self.rel_path, self.unit_id, self.line)
@@ -360,6 +383,7 @@ class ImpactMatch:
         data["file_path"] = self.path
         data["file_name"] = os.path.basename(self.path)
         data["line_number"] = self.line
+        data["review_reason"] = self.review_reason
         return data
 
 
@@ -434,6 +458,18 @@ class ImpactReport:
     applied_files: int = 0
     applied_matches: int = 0
     remaining_matches: int = 0
+    reports_needed: bool = False
+
+    def review_summary(self) -> List[Dict[str, Any]]:
+        groups: Dict[str, List[ImpactMatch]] = defaultdict(list)
+        for match in self.matches:
+            if not match.auto_fixable:
+                groups[match.review_reason].append(match)
+        return [
+            {"reason": reason, "count": len(matches), "action": REVIEW_ACTIONS[reason],
+             "examples": [m.location for m in matches[:3]]}
+            for reason, matches in sorted(groups.items())
+        ]
 
     def impact_rows(self) -> List[Dict[str, Any]]:
         """One row per original source line; identical previews in both modes."""
@@ -465,6 +501,10 @@ class ImpactReport:
                 "status": status,
                 "applied": applied,
                 "manual_review": manual,
+                "review_reason": ", ".join(sorted({m.review_reason for m in matches if m.review_reason})),
+                "action": " ".join(dict.fromkeys(
+                    REVIEW_ACTIONS[m.review_reason] for m in matches if m.review_reason
+                )),
                 "note": " ".join(dict.fromkeys(
                     [m.note for m in matches if m.note] + ([errors[first.path]] if first.path in errors else [])
                 )),
@@ -492,6 +532,9 @@ class ImpactReport:
             "applied_files": self.applied_files,
             "applied_matches": self.applied_matches,
             "remaining_matches": self.remaining_matches,
+            "pending_auto_matches": sum(1 for m in self.matches if m.auto_fixable and not m.applied),
+            "manual_review_reasons": {row["reason"]: row["count"] for row in self.review_summary()},
+            "reports_needed": self.reports_needed,
         }
 
     def to_dict(self) -> Dict[str, Any]:
@@ -501,6 +544,7 @@ class ImpactReport:
             "repo_path": self.repo_path,
             "table": self.table,
             "apply": self.apply,
+            "reports_needed": self.reports_needed,
             "output_dir": self.output_dir,
             "summary": self.summary(),
             "risk_level": self.risk_level,
@@ -510,6 +554,7 @@ class ImpactReport:
             "lineage": self.lineage,
             "matches": [m.to_dict() for m in self.matches],
             "impact_rows": self.impact_rows(),
+            "review_summary": self.review_summary(),
             "warnings": [w.to_dict() for w in self.warnings],
             "files": [
                 {
@@ -531,6 +576,21 @@ class ImpactReport:
         }
 
     # Report renderers are added later in this module.
+
+
+REVIEW_ACTIONS = {
+    "strict_short_names": "Set strict_short_names=false for runtime-template matching, then rerun the preview.",
+    "drop_column_manual": "For a column replacement use operation=rename_column and supply new_column; drop-column query rewrites remain manual.",
+    "conflicting_edits": "Split conflicting operations into separate reviewed runs.",
+    "template_move": "Review the runtime catalog/schema parameter changes for this table move.",
+    "other_table": "This reference belongs to another source/write table; do not rename it for the selected target.",
+    "unscoped_scan": "Use the exact target table or qualify its receiver; scan_all_files is discovery, not unrestricted replacement.",
+    "comment": "Comment/documentation text is not automatically rewritten.",
+    "ambiguous_sql_source": "Qualify the column with the target alias, or make source schemas available to prove ownership.",
+    "unresolved_dataframe": "Use a target-derived DataFrame receiver; dynamic/helper/join output requires review.",
+    "unqualified_table": "Use matching USE CATALOG/SCHEMA context or an explicit table-name-only scan scope.",
+    "unresolved_reference": "Review the note and SQL/receiver context before changing this reference.",
+}
 
 # ---------------------------------------------------------------------------
 # Identifier / path / text utilities
@@ -756,6 +816,9 @@ def iter_repo_files(
     if not os.path.isdir(root):
         raise FileNotFoundError("Repository path not found: {0}".format(repo_path))
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        if _is_generated_report_dir(dirpath):
+            dirnames[:] = []
+            continue
         dirnames[:] = sorted(
             d for d in dirnames
             if d.lower() not in exclude_names and not d.startswith(".sql_impact")
@@ -777,6 +840,27 @@ def iter_repo_files(
             except OSError:
                 continue
             yield full
+
+
+def _is_generated_report_dir(path: str) -> bool:
+    marker = os.path.join(path, ".sql_impact_generated.json")
+    try:
+        if os.path.getsize(marker) <= 4096:
+            with open(marker, encoding="utf-8") as handle:
+                return json.load(handle).get("generated_by") == "dbx_sql_agent"
+    except (OSError, ValueError, AttributeError):
+        pass
+    # Recognise previous releases' custom output directories too.
+    if all(os.path.isfile(os.path.join(path, name)) for name in (
+        "impact_report.json", "manifest.json", "README_MIGRATION.txt"
+    )):
+        try:
+            with open(os.path.join(path, "impact_report.json"), encoding="utf-8") as handle:
+                header = handle.read(4096)
+            return '"tool_version"' in header and '"repo_path"' in header
+        except OSError:
+            pass
+    return False
 
 
 def language_for_path(path: str) -> str:
@@ -2015,11 +2099,12 @@ def _alias_after_table(text: str, end: int) -> Optional[str]:
     as_match = re.match(r"(?i)AS\b", text[i:])
     if as_match:
         i = _skip_sql_space_and_comments(text, i + as_match.end(), len(text))
-    alias_match = re.match(r"`?([A-Za-z_][A-Za-z0-9_$]*)`?", text[i:])
+    alias_match = re.match(r"(`(?:``|[^`])+`|[A-Za-z_][A-Za-z0-9_$]*)", text[i:])
     if not alias_match:
         return None
-    alias = alias_match.group(1)
-    if alias.lower() in SQL_KEYWORDS or alias.lower() in SQL_BOUNDARY_WORDS:
+    raw_alias = alias_match.group(1)
+    alias = unquote_identifier(raw_alias)
+    if not raw_alias.startswith("`") and (alias.lower() in SQL_KEYWORDS or alias.lower() in SQL_BOUNDARY_WORDS):
         return None
     after = _skip_sql_space_and_comments(
         text, i + alias_match.end(), len(text)
@@ -2057,7 +2142,7 @@ def _target_aliases_in_statement(
 
 
 def _sql_column_owner(
-    text: str, pos: int, column: str, target: TableTarget
+    text: str, pos: int, column: str, target: TableTarget, column_schemas: Any = None
 ) -> Tuple[str, str]:
     """Resolve common SQL column roles without treating a write target as a source.
 
@@ -2078,6 +2163,22 @@ def _sql_column_owner(
         except ValueError:
             return False
 
+    bindings: Dict[str, str] = {}
+    conflicting_bindings = set()
+    for _, _, raw in set(refs + _direct_table_refs(mask, "sql")):
+        parts = split_qualified_name(raw)
+        if not is_target(raw):
+            continue
+        common = min(len(parts), len(target.parts))
+        for part, actual in zip(parts[-common:], target.parts[-common:]):
+            if _is_template_part(part) and not _is_template_part(actual):
+                name = _template_variable(part)
+                if name in bindings and bindings[name] != actual:
+                    conflicting_bindings.add(name)
+                bindings[name] = actual
+    for name in conflicting_bindings:
+        bindings.pop(name, None)
+
     cte_names = _cte_names(mask)
     passthrough: set = set()
 
@@ -2086,6 +2187,24 @@ def _sql_column_owner(
         if len(parts) == 1 and parts[0].lower() in cte_names:
             return parts[0].lower() in passthrough
         return is_target(raw)
+
+    def prove_join_owner(sources: Sequence[Tuple[int, int, str]], owned: Any) -> Optional[str]:
+        """Prove uniqueness; never infer ownership from a nearest-table guess."""
+        if column_schemas is None or sum(bool(owned(r)) for r in sources) != 1:
+            return None
+        proof_sources = set()
+        for ref in sources:
+            if owned(ref):
+                continue
+            columns, origin = column_schemas.columns(ref[2], bindings)
+            if columns is None or column.lower() in columns:
+                return None
+            proof_sources.add(origin)
+        if proof_sources:
+            return "Resolved unqualified join column: other source schemas exclude it ({0}).".format(
+                ", ".join(sorted(proof_sources))
+            )
+        return None
 
     def transparent(query: str) -> bool:
         """Only a single-source, unaliased column/* can carry its renamed name."""
@@ -2237,6 +2356,9 @@ def _sql_column_owner(
             return "unknown", "Qualified source is not resolved in this query block."
         if len(block_refs) == 1:
             return ("target" if source_is_target(block_refs[0]) else "other"), "Resolved the sole SELECT source."
+        proof = prove_join_owner(block_refs, source_is_target)
+        if proof:
+            return "target", proof
         return "unknown", "Unqualified column in a multi-table or derived query block."
 
     prefix = _column_prefix(mask, pos)
@@ -2255,8 +2377,16 @@ def _sql_column_owner(
         if matching and all(matching):
             return "target", "Resolved target alias."
         return "other", "Qualified by {0}, which is not a target-table alias.".format(prefix)
-    if writes and (not refs or all(is_target(r[2]) for r in refs)):
+    relations = [
+        r for r in set(refs + _direct_table_refs(mask, "sql"))
+        if _paren_depth(mask, r[0]) == 0
+        and not (len(split_qualified_name(r[2])) == 1 and r[2].lower() in SQL_KEYWORDS)
+    ]
+    if writes and relations and all(is_target(r[2]) for r in relations):
         return ("target" if is_target(writes[0].group(1)) else "other"), "Single-table DML/DDL."
+    proof = prove_join_owner(relations, lambda ref: relation_is_target(ref[2]))
+    if proof:
+        return "target", proof
     return "unknown", "Unqualified column in a multi-table statement; source is unresolved."
 
 
@@ -2594,6 +2724,7 @@ class _PythonReferences:
         self.constants = dict(previous.constants) if previous else {}
         self.spans: List[Tuple[int, int]] = []
         self.ignored: List[Tuple[int, int]] = []
+        self.strict_spans: List[Tuple[int, int]] = []
         self.has_target_input = False
         self.text = ""
 
@@ -2602,6 +2733,9 @@ class _PythonReferences:
 
     def ignores(self, pos: int) -> bool:
         return not self.owns(pos) and any(s <= pos < e for s, e in self.ignored)
+
+    def strict_at(self, pos: int) -> bool:
+        return any(s <= pos < e for s, e in self.strict_spans)
 
     @staticmethod
     def dotted(node: Any) -> str:
@@ -2690,14 +2824,18 @@ class _PythonReferences:
     def expr_owner(self, node: Any) -> str:
         if isinstance(node, ast.Name):
             owner = self.frames.get(node.id, "unknown")
-            self.has_target_input |= owner == "target"
+            self.has_target_input |= owner in ("target", "strict")
             return owner
         if isinstance(node, ast.Subscript):
             owner = self.expr_owner(node.value)
             self.selector(node.slice, owner == "target")
+            if owner == "strict":
+                self.strict_spans.append(_python_node_span(self.text, node.slice))
             return owner
         if isinstance(node, ast.Attribute):
             owner = self.expr_owner(node.value)
+            if owner == "strict":
+                self.strict_spans.append(_python_node_span(self.text, node))
             if owner == "target" and node.attr not in {
                 "schema", "columns", "dtypes", "write", "writeStream", "rdd",
                 "stat", "na", "storageLevel", "isStreaming", "sparkSession",
@@ -2741,14 +2879,16 @@ class _PythonReferences:
                     parts = split_qualified_name(value)
                     owner = "target" if suffix_match(parts, self.target.parts) else "other"
                     if self.strict and not _short_ref_policy(parts, self.target.parts, True)[1]:
-                        owner = "unknown"
-            self.has_target_input |= owner == "target"
+                        owner = "strict" if owner == "target" else owner
+            self.has_target_input |= owner in ("target", "strict")
             return owner
         receiver = self.expr_owner(node.func.value) if isinstance(node.func, ast.Attribute) else "unknown"
         if method in self._selectors:
             for i, arg in enumerate(node.args):
                 if method == "withColumnRenamed" and i > 0:
                     continue  # the new output name is not an input column
+                if receiver == "strict":
+                    self.strict_spans.append(_python_node_span(self.text, arg))
                 self.selector(arg, receiver == "target", True, method in ("selectExpr", "filter", "where"))
             for kw in node.keywords:
                 self.selector(kw.value, receiver == "target", False)
@@ -2878,6 +3018,107 @@ def _column_kind_and_note(line: str, column: str) -> Tuple[str, str, bool]:
     return "column_reference", "", False
 
 
+def _template_variable(part: str) -> str:
+    return unquote_identifier(part).strip().lstrip("${").rstrip("}").strip()
+
+
+class _ColumnSchemas:
+    """Cached source schemas from explicit DDL or bounded, read-only Spark metadata."""
+
+    def __init__(self, metadata: Optional[TableMetadata], lookup: Any = None):
+        self.declared: Dict[Tuple[str, ...], Optional[set]] = {}
+        self.invalidated: set = set()
+        self.live: Dict[Tuple[str, ...], Optional[set]] = {}
+        self.lookup = lookup
+        self.lookups = 0
+        if metadata and metadata.loaded:
+            self.live[self.key(metadata.full_name)] = {c.name.lower() for c in metadata.columns}
+
+    @staticmethod
+    def key(raw: str) -> Tuple[str, ...]:
+        # Identifier matching is case-insensitive, but Python/job parameter
+        # names are not: {CAT} must not borrow the schema declared for {cat}.
+        return tuple(
+            "{" + _template_variable(p) + "}" if _is_template_part(p) else p.lower()
+            for p in split_qualified_name(raw)
+        )
+
+    def observe(self, loaded: LoadedFile) -> None:
+        for unit in loaded.units:
+            for start, end in _sql_regions(unit.text, unit.language):
+                sql = _sql_mask(unit.text[start:end])
+                create = re.compile(
+                    r"(?i)\bCREATE\s+(?:OR\s+REPLACE\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+                    r"(" + _QPART + r"(?:\s*\.\s*" + _QPART + r"){0,2})\s*\("
+                )
+                for match in create.finditer(sql):
+                    key = self.key(match.group(1))
+                    opening = match.end() - 1
+                    closing = _skip_balanced(sql, opening)
+                    if closing <= opening or sql[closing - 1:closing] != ")":
+                        continue
+                    body = sql[opening + 1:closing - 1]
+                    cuts = [-1] + [i for i, ch in enumerate(body)
+                                   if ch == "," and _paren_depth(body, i) == 0] + [len(body)]
+                    columns = set()
+                    complete = True
+                    for a, b in zip(cuts, cuts[1:]):
+                        definition = body[a + 1:b].strip()
+                        first = QNAME_RE.match(definition)
+                        if not first:
+                            complete = False
+                            break
+                        name = first.group()
+                        if name.upper() in {"CONSTRAINT", "PRIMARY", "FOREIGN", "CHECK", "UNIQUE"}:
+                            continue
+                        if name.upper() in {"LIKE", "SELECT", "WITH"}:
+                            complete = False
+                            break
+                        if _is_template_part(name) or not definition[first.end():].strip():
+                            complete = False
+                            break
+                        columns.add(unquote_identifier(name).lower())
+                    if complete and columns:
+                        if key in self.declared and self.declared[key] != columns:
+                            self.invalidated.add(key)
+                        self.declared[key] = columns
+                for match in re.finditer(
+                    r"(?i)\bALTER\s+TABLE\s+(" + _QPART + r"(?:\s*\.\s*" + _QPART + r"){0,2})", sql
+                ):
+                    self.invalidated.add(self.key(match.group(1)))
+
+    def columns(self, raw: str, bindings: Dict[str, str]) -> Tuple[Optional[set], str]:
+        try:
+            parts = split_qualified_name(raw)
+        except ValueError:
+            return None, ""
+        symbolic = self.key(raw)
+        resolved = []
+        for part in parts:
+            if _is_template_part(part):
+                actual = bindings.get(_template_variable(part))
+                if actual is None:
+                    resolved = []
+                    break
+                resolved.append(actual)
+            else:
+                resolved.append(part)
+        concrete = tuple(p.lower() for p in resolved)
+        if len(concrete) == 3:
+            if concrete not in self.live and self.lookup and self.lookups < 64:
+                self.lookups += 1
+                try:
+                    self.live[concrete] = {str(c).lower() for c in self.lookup(resolved)}
+                except Exception:
+                    self.live[concrete] = None
+            if self.live.get(concrete) is not None:
+                return self.live[concrete], "live table metadata"
+        for key in (symbolic, concrete):
+            if key in self.declared and key not in self.invalidated:
+                return self.declared[key], "repository CREATE TABLE schema"
+        return None, ""
+
+
 def scan_column_refs(
     unit: FileUnit,
     op: Operation,
@@ -2889,6 +3130,7 @@ def scan_column_refs(
     notebook: bool = False,
     python_context: Any = None,
     strict_short_names: bool = False,
+    column_schemas: Any = None,
 ) -> List[Dict[str, Any]]:
     """Find references to op.column in one unit."""
     if not op.column:
@@ -3022,12 +3264,16 @@ def scan_column_refs(
             )
             if not statement_refs:
                 continue
-            owner, reason = _sql_column_owner(statement, local - stmt_start, column, target)
+            owner, reason = _sql_column_owner(statement, local - stmt_start, column, target, column_schemas)
             if owner == "alias":
                 continue
             if owner != "target":
                 auto = False
                 confidence = "medium" if owner == "unknown" else "low"
+                if owner == "other":
+                    note_parts.append("Reference belongs to a different source/write table; kept unchanged.")
+            elif "repository CREATE TABLE schema" in reason:
+                confidence = "medium"
             note_parts.append(reason)
             scope_notes = [
                 r["note"] for r in statement_refs
@@ -3048,6 +3294,8 @@ def scan_column_refs(
                     "Could not tie this column reference to the target table; "
                     "verify the receiver before changing the code."
                 )
+                if python_context is not None and python_context.strict_at(start):
+                    note_parts.append("Strict mode blocked the target DataFrame read's unresolved qualifiers.")
             else:
                 auto = auto_edit
                 confidence = "high"
@@ -3429,6 +3677,7 @@ def scan_repository(
     config: Optional[ScanConfig] = None,
     metadata: Optional[TableMetadata] = None,
     new_table_parts: Optional[Sequence[str]] = None,
+    schema_lookup: Any = None,
 ) -> ScanResult:
     cfg = config or ScanConfig()
     result = ScanResult()
@@ -3457,6 +3706,10 @@ def scan_repository(
             result.errors.append("{0}: {1}".format(loaded.rel_path, loaded.error))
             continue
         result.loaded_files.append(loaded)
+    column_schemas = _ColumnSchemas(metadata, schema_lookup)
+    for loaded in result.loaded_files:
+        column_schemas.observe(loaded)
+    for loaded in result.loaded_files:
         # First pass: table references and DataFrame variables derived from the
         # target. The variable set lets a notebook cell such as
         # `df.select("amount")` be scanned even though the cell itself does not
@@ -3546,6 +3799,7 @@ def scan_repository(
                     notebook=loaded.is_notebook,
                     python_context=context,
                     strict_short_names=cfg.strict_short_names,
+                    column_schemas=column_schemas,
                 )
                 for cand in col_candidates:
                     line_no, col_no, line, _, _ = line_info(unit.text, cand["start"])
@@ -3659,6 +3913,15 @@ def scan_repository(
         seen_matches.add(key)
         unique_matches.append(match)
     result.matches = unique_matches
+    if any(m.auto_fixable and "repository CREATE TABLE schema" in m.note for m in result.matches):
+        result.warnings.append(WarningItem(
+            path=root, rel_path="", unit_id=None, line=None,
+            severity="medium", kind="declared_schema_proof",
+            message=(
+                "Some unqualified join columns were resolved using repository CREATE TABLE declarations. "
+                "Verify those declarations match the source schemas used by your jobs; live metadata is preferred."
+            ),
+        ))
     _populate_line_previews(result)
     return result
 
@@ -3984,14 +4247,12 @@ def write_restore_script(
 def apply_file_changes(
     changes: Sequence[FileChange],
     repo_root: str,
-    output_dir: str,
+    output_dir: Optional[str],
     backup_files: bool = True,
 ) -> Tuple[int, int, List[str], Optional[str], Optional[str]]:
     """Write auto-fixable changes. Returns counts, backup root and restore script."""
     backup_root: Optional[str] = None
-    if backup_files:
-        backup_root = os.path.join(output_dir, "code_backup")
-        os.makedirs(backup_root, exist_ok=True)
+    backup_base = output_dir
     changed_files = 0
     changed_matches = 0
     errors: List[str] = []
@@ -4021,7 +4282,15 @@ def apply_file_changes(
             change.error = errors[-1]
             continue
         try:
-            if backup_root and backup_files:
+            if backup_files:
+                if backup_root is None:
+                    # Reports-off means no generated folders inside the source
+                    # repo. Keep safety backups outside it, created only on write.
+                    if not backup_base:
+                        backup_base = tempfile.mkdtemp(prefix="dbx_sql_backup_")
+                    parent = os.path.join(backup_base, "code_backup")
+                    os.makedirs(parent, exist_ok=True)
+                    backup_root = tempfile.mkdtemp(prefix=timestamp_slug() + "_", dir=parent)
                 change.backup_path = _backup_file(loaded, backup_root)
                 backed_up.append(loaded.rel_path)
             text_to_write = change.updated_raw
@@ -4040,7 +4309,7 @@ def apply_file_changes(
     restore_script = None
     if backup_root and backed_up:
         restore_script = write_restore_script(
-            repo_root, backup_root, sorted(backed_up), output_dir
+            repo_root, backup_root, sorted(backed_up), backup_base
         )
     return changed_files, changed_matches, errors, backup_root, restore_script
 
@@ -4931,7 +5200,7 @@ def _truncate_lines(text: str, limit: int = 200) -> str:
     lines = text.splitlines()
     if len(lines) <= limit:
         return text
-    return "\n".join(lines[:limit]) + "\n... ({0} more lines; see code_changes.diff)".format(
+    return "\n".join(lines[:limit]) + "\n... ({0} more lines; diff truncated)".format(
         len(lines) - limit
     )
 
@@ -4939,7 +5208,7 @@ def _truncate_lines(text: str, limit: int = 200) -> str:
 def _render_lineage_markdown(report: ImpactReport) -> List[str]:
     lineage = report.lineage or {}
     lines: List[str] = []
-    if not lineage:
+    if not lineage or lineage.get("skipped"):
         return lines
     lines.append("## Unity Catalog lineage / runtime impact")
     lines.append("")
@@ -4952,7 +5221,8 @@ def _render_lineage_markdown(report: ImpactReport) -> List[str]:
     else:
         lines.append(
             "Lineage was not available (system tables disabled, no Spark session, or missing permissions). "
-            "Use `lineage_queries.sql` in the output folder as an admin."
+            + ("Use `lineage_queries.sql` in the output folder as an admin." if report.reports_needed
+               else "Enable reports_needed to generate manual lineage queries if needed.")
         )
     lines.append("")
 
@@ -5044,27 +5314,43 @@ def report_to_markdown(report: ImpactReport) -> str:
     lines.append("")
     if report.applied:
         lines.append(
-            "**SUCCESS: {0} file(s) and {1} reference(s) were updated.**".format(
-                report.applied_files, report.applied_matches
+            "**{0}: {1} file(s) and {2} reference(s) were updated.**".format(
+                "PARTIAL UPDATE" if report.errors or summary["pending_auto_matches"] else "SUCCESS",
+                report.applied_files, report.applied_matches,
             )
         )
-        if report.remaining_matches:
+        if summary["manual_review"]:
             lines.append(
                 "**{0} reference(s) still need manual review.**".format(
-                    report.remaining_matches
+                    summary["manual_review"]
                 )
             )
-    elif report.apply:
+    elif report.apply and report.errors:
+        lines.append("**No files were updated because a write failed.** See errors below.")
+    elif report.apply and report.matches:
         lines.append(
-            "**No automatic edits were available.** {0} reference(s) require manual review.".format(
-                report.remaining_matches
+            "**No files were updated.** {0} reference(s) require manual review; see the reasons below.".format(
+                summary["manual_review"]
             )
         )
+    elif report.apply:
+        lines.append("**No references matched; no source changes were needed.**")
     else:
         lines.append(
             "**Dry run: no files were modified.** Review the proposed changes, then re-run with `apply=True`."
         )
     lines.append("")
+    if report.review_summary():
+        lines.extend(["### Why references are blocked", "",
+                      "| Reason | References | Action |", "| --- | --- | --- |"])
+        for item in report.review_summary():
+            lines.append("| {0} | {1} | {2} |".format(
+                _md_cell(item["reason"]), item["count"], _md_cell(item["action"])
+            ))
+        lines.append("")
+    if not report.reports_needed:
+        lines.append("Reports are disabled: no report or migration-script files were generated.")
+        lines.append("")
     lines.append(
         "Generated: `{0}` | Repo: `{1}` | Risk: **{2}**".format(
             report.generated_at, report.repo_path, report.risk_level.upper()
@@ -5170,7 +5456,7 @@ def report_to_markdown(report: ImpactReport) -> str:
     if report.file_changes:
         lines.append("## Preview: how the code will look after")
         lines.append("")
-        lines.append("Full diff: `code_changes.diff`.")
+        lines.append("Full diff: `code_changes.diff`." if report.reports_needed else "In-memory diff preview (no diff file generated).")
         lines.append("")
         for change in report.file_changes:
             if not change.diff:
@@ -5188,7 +5474,10 @@ def report_to_markdown(report: ImpactReport) -> str:
 
     lines.append("## Generated scripts")
     lines.append("")
-    lines.append("Run in numeric order. Review every file before executing it.")
+    if report.reports_needed:
+        lines.append("Review the runbook before executing scripts; rollback is not part of forward migration.")
+    else:
+        lines.append("Disabled. Set `reports_needed=True` to generate reports and SQL scripts.")
     lines.append("")
     for name, path in report.scripts.items():
         lines.append("- `{0}` — `{1}`".format(name, path))
@@ -5315,6 +5604,8 @@ ImpactReport.to_markdown = report_to_markdown  # type: ignore[attr-defined]
 
 
 def write_artifacts(report: ImpactReport) -> Dict[str, str]:
+    if not report.reports_needed:
+        return {}
     os.makedirs(report.output_dir, exist_ok=True)
     artifacts: Dict[str, str] = {}
     md_path = os.path.join(report.output_dir, "impact_report.md")
@@ -5327,7 +5618,7 @@ def write_artifacts(report: ImpactReport) -> Dict[str, str]:
     with open(impact_path, "w", encoding="utf-8", newline="") as handle:
         fields = [
             "file_path", "file_name", "before", "after", "line_number",
-            "cell", "table", "status", "applied", "manual_review", "note",
+            "cell", "table", "status", "applied", "manual_review", "review_reason", "action", "note",
         ]
         writer = csv.DictWriter(handle, fieldnames=fields)
         writer.writeheader()
@@ -5338,7 +5629,7 @@ def write_artifacts(report: ImpactReport) -> Dict[str, str]:
             "file_path", "file_name", "line_number",
             "location", "rel_path", "unit", "line", "kind", "operation",
             "confidence", "auto_fixable", "applied", "matched", "replacement",
-            "before", "after", "note",
+            "before", "after", "review_reason", "note",
         ]
         writer = csv.DictWriter(handle, fieldnames=fields)
         writer.writeheader()
@@ -5361,6 +5652,7 @@ def write_artifacts(report: ImpactReport) -> Dict[str, str]:
                     "replacement": match.replacement or "",
                     "before": match.before,
                     "after": match.after or "",
+                    "review_reason": match.review_reason,
                     "note": match.note,
                 }
             )
@@ -5441,32 +5733,46 @@ def _print_summary(report: ImpactReport) -> None:
     print("Risk: {0}".format(report.risk_level.upper()))
     if report.applied:
         print(
-            "SUCCESS: updated {0} file(s) and {1} reference(s).".format(
-                report.applied_files, report.applied_matches
+            "{0}: updated {1} file(s) and {2} reference(s).".format(
+                "PARTIAL UPDATE" if report.errors or summary["pending_auto_matches"] else "SUCCESS",
+                report.applied_files, report.applied_matches,
             )
         )
-        if report.remaining_matches:
+        if summary["manual_review"]:
             print(
                 "MANUAL FOLLOW-UP: {0} reference(s) still need review.".format(
-                    report.remaining_matches
+                    summary["manual_review"]
                 )
             )
+    elif report.apply and report.errors:
+        print("NO FILES UPDATED: writing failed. See errors below.")
+    elif report.apply and report.matches:
+        print("NO FILES UPDATED: {0} reference(s) are blocked; apply=true does not override their safety checks.".format(
+            summary["manual_review"]
+        ))
     elif report.apply:
-        print(
-            "NO AUTOMATIC EDITS: {0} reference(s) require manual review.".format(
-                report.remaining_matches
-            )
-        )
+        print("NO CHANGES: no references matched (they may already have been renamed).")
     else:
-        print("DRY RUN: no files were modified.")
-    print("Report: {0}".format(report.artifacts.get("markdown", "")))
-    print("Table : {0}".format(report.artifacts.get("impact_csv", "")))
+        print("DRY RUN: {0} automatic change(s) planned; {1} manual reference(s). Source files were not modified.".format(
+            summary["auto_fixable"], summary["manual_review"]
+        ))
+    if summary["pending_auto_matches"] and report.apply:
+        print("NOT APPLIED: {0} planned automatic edit(s); inspect write errors.".format(summary["pending_auto_matches"]))
+    for row in report.review_summary():
+        print("  {0}: {1} reference(s). {2}".format(row["reason"], row["count"], row["action"]))
+    if report.reports_needed:
+        print("Report: {0}".format(report.artifacts.get("markdown", "")))
+        print("Table : {0}".format(report.artifacts.get("impact_csv", "")))
+    else:
+        print("Reports disabled: no report or SQL-script folders/files generated.")
     if report.scripts:
         print("Scripts:")
         for name, path in report.scripts.items():
             print("  {0}: {1}".format(name, path))
     if report.backup_root:
         print("Code backup: {0}".format(report.backup_root))
+        if not report.reports_needed:
+            print("Safety backup is outside the repo on temporary driver storage; copy it to durable storage if needed.")
     if report.restore_script:
         print("Restore code: python {0}".format(report.restore_script))
     if report.errors:
@@ -5496,6 +5802,7 @@ def run_impact_analysis(
     scan_all_files_for_columns: bool = False,
     backup_files: bool = True,
     verbose: bool = True,
+    reports_needed: Any = False,
 ) -> ImpactReport:
     """Analyze a repository, optionally apply rename edits, and generate scripts.
 
@@ -5517,13 +5824,18 @@ def run_impact_analysis(
         False (default) for a dry run. True writes auto-fixable code changes
         after backing up every modified file.
     output_dir:
-        Where reports, scripts and code backups are written. Defaults to
-        `<repo>/_sql_impact/<timestamp>` (or a temp directory if not writable).
+        Used only when reports_needed=True. Relative paths such as docs/reports
+        are resolved against repo_path. Otherwise ignored, never created.
+    reports_needed:
+        False (default): in-memory table only, no reports or SQL scripts.
+        True: generate reports and migration scripts. Code safety backups are
+        independent; reports-off apply keeps them on temporary driver storage.
     spark:
         Optional active Spark session. If omitted, the active session is used
         when available. Without Spark, table metadata/lineage are skipped.
     """
     apply = _as_bool(apply, False)
+    reports_needed = _as_bool(reports_needed, False)
     include_lineage = _as_bool(include_lineage, True)
     include_query_history = _as_bool(include_query_history, False)
     backup_files = _as_bool(backup_files, True)
@@ -5593,11 +5905,20 @@ def run_impact_analysis(
         # Use fully qualified names in generated SQL when context is available.
         rename_table_op.new_name = new_target.full_name
 
-    if output_dir:
-        out = os.path.abspath(os.path.expanduser(str(output_dir)))
-        os.makedirs(out, exist_ok=True)
-    else:
-        out = _default_output_dir(repo_root)
+    out = ""
+    if reports_needed:
+        if output_dir:
+            requested_out = os.path.expanduser(str(output_dir))
+            base = repo_root if os.path.isdir(repo_root) else os.path.dirname(repo_root)
+            out = os.path.abspath(os.path.join(base, requested_out))
+            if os.path.normcase(out) == os.path.normcase(base):
+                raise ValueError("Choose a separate output folder such as docs/reports, not the repo root.")
+            os.makedirs(out, exist_ok=True)
+        else:
+            out = _default_output_dir(repo_root)
+        _write_text_file(os.path.join(out, ".sql_impact_generated.json"), json.dumps({
+            "generated_by": "dbx_sql_agent", "version": __version__,
+        }))
     report = ImpactReport(
         repo_path=repo_root,
         table=target.full_name,
@@ -5605,6 +5926,7 @@ def run_impact_analysis(
         apply=apply,
         generated_at=now_utc(),
         output_dir=out,
+        reports_needed=reports_needed,
     )
 
     metadata = load_table_metadata(target, session, full_name=target.full_name)
@@ -5623,7 +5945,7 @@ def run_impact_analysis(
     report.lineage = lineage
 
     exclude = list(exclude_dirs)
-    output_base = os.path.basename(os.path.normpath(out))
+    output_base = os.path.basename(os.path.normpath(out)) if out else ""
     if output_base and output_base not in exclude:
         exclude.append(output_base)
     config = ScanConfig(
@@ -5640,6 +5962,7 @@ def run_impact_analysis(
         config=config,
         metadata=metadata,
         new_table_parts=code_new_table_parts,
+        schema_lookup=(lambda parts: session.table(sql_name(parts)).columns) if session is not None else None,
     )
     report.files_scanned = len(scan.loaded_files)
     report.matches = scan.matches
@@ -5666,24 +5989,22 @@ def run_impact_analysis(
         ops, metadata, scan.matches, scan.warnings, lineage
     )
 
-    try:
-        report.scripts = build_migration_scripts(
-            target,
-            ops,
-            metadata,
-            out,
-            lineage=lineage if include_lineage else None,
-        )
-    except Exception as exc:
-        report.errors.append("Script generation failed: {0}".format(exc))
-        if verbose:
-            traceback.print_exc()
+    if reports_needed:
+        try:
+            report.scripts = build_migration_scripts(
+                target, ops, metadata, out,
+                lineage=lineage if include_lineage else None,
+            )
+        except Exception as exc:
+            report.errors.append("Script generation failed: {0}".format(exc))
+            if verbose:
+                traceback.print_exc()
 
     if apply:
         changed_files, changed_matches, write_errors, backup_root, restore_script = apply_file_changes(
             report.file_changes,
             repo_root,
-            out,
+            out or None,
             backup_files=bool(backup_files),
         )
         report.applied = changed_files > 0
@@ -5694,12 +6015,13 @@ def run_impact_analysis(
         report.restore_script = restore_script
     report.remaining_matches = sum(1 for m in report.matches if not m.applied)
 
-    try:
-        write_artifacts(report)
-    except Exception as exc:
-        report.errors.append("Report writing failed: {0}".format(exc))
-        if verbose:
-            traceback.print_exc()
+    if reports_needed:
+        try:
+            write_artifacts(report)
+        except Exception as exc:
+            report.errors.append("Report writing failed: {0}".format(exc))
+            if verbose:
+                traceback.print_exc()
     if verbose:
         _print_summary(report)
     return report
@@ -5742,6 +6064,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--apply", action="store_true", help="Write auto-fixable code changes")
     parser.add_argument("--output-dir", help="Report/script output directory")
+    parser.add_argument("--reports-needed", action="store_true", help="Generate report/SQL files (off by default)")
     parser.add_argument("--no-lineage", action="store_true", help="Skip Unity Catalog lineage")
     parser.add_argument("--include-query-history", action="store_true", help="Query system.query.history")
     parser.add_argument("--lookback-days", type=int, default=30, help="Lineage lookback window")
@@ -5824,11 +6147,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             scan_all_files_for_columns=args.scan_all_files,
             backup_files=not args.no_backup,
             verbose=not (args.quiet or args.json),
+            reports_needed=args.reports_needed,
         )
         if args.print_report and not args.json:
             print(report.to_markdown())
         if args.json:
             print(json.dumps(report.to_dict(), indent=2, default=str))
+        if report.errors:
+            return 2
+        if args.apply and report.matches and not report.summary()["auto_fixable"] and any(
+            op.kind.startswith("rename_") for op in report.operations
+        ):
+            print("No rename was applied. See review_reason/action; apply=true cannot force ambiguous changes.", file=sys.stderr)
+            return 3
         if args.fail_on_manual and any(not m.auto_fixable for m in report.matches):
             return 3
         if args.fail_on_risk and risk_meets_threshold(report.risk_level, args.fail_on_risk):
