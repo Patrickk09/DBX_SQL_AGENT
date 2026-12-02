@@ -21,6 +21,8 @@ def run(repo: Path, table: str, operations, **kwargs):
         output_dir=str(out),
         include_lineage=False,
         reports_needed=kwargs.pop("reports_needed", True),
+        # Keep the original conservative-detector regressions explicit.
+        rename_policy=kwargs.pop("rename_policy", "conservative"),
         verbose=False,
         **kwargs
     )

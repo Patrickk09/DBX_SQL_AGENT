@@ -10,7 +10,7 @@ What it does
    a table and, optionally, one of its columns.
 2. Produces a line-level impact report (path, line, before/after, confidence)
    plus unified diffs, Markdown, JSON, and a CSV line-impact table.
-3. Applies safe code changes for table / column renames (dry-run by default).
+3. Applies every proposed table / column rename after approval (dry-run by default).
 4. Generates runnable SQL scripts for a live table migration:
    preflight, backup (DEEP CLONE), in-place ALTER, rebuild fallback,
    validation, rollback and grants.
@@ -20,6 +20,8 @@ What it does
 Design rules
 ------------
 * Dry-run by default. `apply=True` is required to write files.
+* Dry-run shows the complete rename plan, including scope advisories.
+  `apply=True` approves all proposed renames, not a second manual-review gate.
 * Code is backed up before any write; a restore script is generated.
 * Renames are auto-edited. Add/drop column impacts are reported, but query
   semantics are not guessed: drop-column code edits are manual by design.
@@ -57,6 +59,7 @@ from __future__ import annotations
 import argparse
 import ast
 import base64
+import copy
 import csv
 import dataclasses
 import datetime as _dt
@@ -76,7 +79,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -348,9 +351,14 @@ class ImpactMatch:
     context: str = ""
     before: str = ""
     after: Optional[str] = None
+    approval_override: bool = False
+    detector_note: str = ""
+    edit_error: str = ""
 
     @property
     def review_reason(self) -> str:
+        if self.edit_error:
+            return "conflicting_edits"
         if self.auto_fixable:
             return ""
         text = self.note.lower()
@@ -429,7 +437,7 @@ class FileChange:
 
     @property
     def manual_count(self) -> int:
-        return sum(1 for m in self.matches if not m.auto_fixable)
+        return sum(1 for m in self.matches if not m.auto_fixable and not m.edit_error)
 
 
 @dataclasses.dataclass
@@ -459,11 +467,19 @@ class ImpactReport:
     applied_matches: int = 0
     remaining_matches: int = 0
     reports_needed: bool = False
+    rename_policy: str = "reviewed"
+    tool_version: str = __version__
+    request_signature: str = ""
+    plan_id: str = ""
+
+    @property
+    def is_reviewed_rename(self) -> bool:
+        return self.rename_policy == "reviewed" and all(op.kind.startswith("rename_") for op in self.operations)
 
     def review_summary(self) -> List[Dict[str, Any]]:
         groups: Dict[str, List[ImpactMatch]] = defaultdict(list)
         for match in self.matches:
-            if not match.auto_fixable:
+            if not match.auto_fixable and not match.edit_error:
                 groups[match.review_reason].append(match)
         return [
             {"reason": reason, "count": len(matches), "action": REVIEW_ACTIONS[reason],
@@ -482,7 +498,7 @@ class ImpactReport:
             first = matches[0]
             automatic = [m for m in matches if m.auto_fixable]
             applied = any(m.applied for m in matches)
-            manual = any(not m.auto_fixable for m in matches)
+            manual = any(not m.auto_fixable and not m.edit_error for m in matches)
             status = "manual_review"
             if automatic:
                 status = "applied" if applied else "planned"
@@ -490,6 +506,21 @@ class ImpactReport:
                     status = "not_applied"
                 if manual:
                     status += "_with_manual_review"
+            if any(m.edit_error for m in matches):
+                status = "conflict"
+            notes = []
+            for match in matches:
+                if match.approval_override:
+                    notes.append(
+                        "Approved by apply=true; included in the reviewed rename plan."
+                        if self.apply else
+                        "Included in the full rename preview. Applying approves this proposal, including its scope advisory: "
+                        + match.detector_note
+                    )
+                elif match.note:
+                    notes.append(match.note)
+                if match.edit_error:
+                    notes.append(match.edit_error)
             rows.append({
                 "file_path": first.path,
                 "file_name": os.path.basename(first.path),
@@ -505,15 +536,13 @@ class ImpactReport:
                 "action": " ".join(dict.fromkeys(
                     REVIEW_ACTIONS[m.review_reason] for m in matches if m.review_reason
                 )),
-                "note": " ".join(dict.fromkeys(
-                    [m.note for m in matches if m.note] + ([errors[first.path]] if first.path in errors else [])
-                )),
+                "note": " ".join(dict.fromkeys(notes + ([errors[first.path]] if first.path in errors else []))),
             })
         return rows
 
     def summary(self) -> Dict[str, Any]:
         auto = sum(1 for m in self.matches if m.auto_fixable)
-        manual = len(self.matches) - auto
+        manual = sum(1 for m in self.matches if not m.auto_fixable and not m.edit_error)
         table_refs = sum(1 for m in self.matches if m.kind == "table_reference")
         column_refs = sum(1 for m in self.matches if m.kind == "column_reference")
         return {
@@ -535,11 +564,16 @@ class ImpactReport:
             "pending_auto_matches": sum(1 for m in self.matches if m.auto_fixable and not m.applied),
             "manual_review_reasons": {row["reason"]: row["count"] for row in self.review_summary()},
             "reports_needed": self.reports_needed,
+            "rename_policy": self.rename_policy,
+            "included_flagged_references": sum(m.approval_override for m in self.matches),
+            "edit_conflicts": sum(bool(m.edit_error) for m in self.matches),
         }
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "tool_version": __version__,
+            "tool_version": self.tool_version,
+            "rename_policy": self.rename_policy,
+            "plan_id": self.plan_id,
             "generated_at": self.generated_at,
             "repo_path": self.repo_path,
             "table": self.table,
@@ -3932,7 +3966,7 @@ def scan_repository(
 
 
 def _populate_line_previews(scan: ScanResult) -> None:
-    """Apply all safe edits on a line together, retaining the original snapshot."""
+    """Apply all selected edits on a line together, retaining the original snapshot."""
     grouped: Dict[Tuple[str, int, int], List[ImpactMatch]] = defaultdict(list)
     units = {(lf.path, u.index): u for lf in scan.loaded_files for u in lf.units}
     for match in scan.matches:
@@ -3946,7 +3980,7 @@ def _populate_line_previews(scan: ScanResult) -> None:
                     if (left.start, left.end, left.replacement) != (right.start, right.end, right.replacement):
                         for match in (left, right):
                             match.auto_fixable = False
-                            match.note += " Conflicting overlapping edits; manual review required."
+                            match.edit_error = "Conflicting overlapping replacements; no valid combined edit exists."
     for (path, index, _), matches in grouped.items():
         text = units[(path, index)].text
         start = line_info(text, matches[0].start)[3]
@@ -3960,6 +3994,61 @@ def _populate_line_previews(scan: ScanResult) -> None:
         for match in matches:
             match.before = before
             match.after = after
+
+
+def _include_reviewed_renames(scan: ScanResult) -> None:
+    """Preview ALL proposed renames; apply=True is approval of this complete plan."""
+    for match in scan.matches:
+        if match.edit_error or match.replacement is None or not match.operation.startswith("rename_"):
+            continue
+        if not match.auto_fixable:
+            match.approval_override = True
+            match.detector_note = match.note
+            match.note = "Included in the complete reviewed rename plan."
+            match.auto_fixable = True
+    _populate_line_previews(scan)
+
+
+def _rename_plan_id(report: ImpactReport) -> str:
+    snapshot = {
+        "request": report.request_signature,
+        "version": report.tool_version,
+        "table": report.table,
+        "repo_path": report.repo_path,
+        "policy": report.rename_policy,
+        "operations": [op.to_dict() for op in report.operations],
+        "files": [
+            (fc.loaded.path, fc.loaded.rel_path, fc.loaded.encoding, fc.loaded.newline,
+             fc.loaded.is_notebook, fc.loaded.original_hash, sha256_text(fc.loaded.raw),
+             sha256_text(fc.updated_raw) if fc.updated_raw is not None else None)
+            for fc in report.file_changes
+        ],
+        "edits": [
+            (m.path, m.unit_index, m.start, m.end, m.matched, m.replacement,
+             m.auto_fixable, m.edit_error, m.before, m.after)
+            for m in report.matches
+        ],
+    }
+    return sha256_text(json.dumps(snapshot, sort_keys=True))
+
+
+def _preflight_reviewed_files(changes: Sequence[FileChange]) -> List[str]:
+    """Reject stale files before writing ANY file in an approved plan."""
+    errors = []
+    for change in changes:
+        if change.updated_raw is None or change.updated_raw == change.loaded.raw:
+            continue
+        try:
+            current = Path(change.loaded.path).read_text(encoding=change.loaded.encoding)
+            expected = sha256_text(change.loaded.raw.replace("\r\n", "\n"))
+            if sha256_text(current.replace("\r\n", "\n")) == expected:
+                continue
+            message = "File changed since preview; rerun apply=false before applying this plan."
+        except (OSError, UnicodeError) as exc:
+            message = "Cannot verify reviewed file: {0}".format(exc)
+        change.error = "{0}: {1}".format(change.loaded.rel_path, message)
+        errors.append(change.error)
+    return errors
 
 
 def normalize_operations(raw_operations: Any) -> List[Operation]:
@@ -4105,8 +4194,6 @@ def _notebook_diff(loaded: LoadedFile, updated_units: Dict[int, str]) -> str:
 def _notebook_updated_raw(
     loaded: LoadedFile, updated_units: Dict[int, str]
 ) -> str:
-    import copy
-
     notebook = copy.deepcopy(loaded.notebook or {})
     cells = notebook.get("cells") or []
     for unit in loaded.units:
@@ -4250,7 +4337,7 @@ def apply_file_changes(
     output_dir: Optional[str],
     backup_files: bool = True,
 ) -> Tuple[int, int, List[str], Optional[str], Optional[str]]:
-    """Write auto-fixable changes. Returns counts, backup root and restore script."""
+    """Write selected changes. Returns counts, backup root and restore script."""
     backup_root: Optional[str] = None
     backup_base = output_dir
     changed_files = 0
@@ -4375,7 +4462,13 @@ def assess_risk(
     for warning in warnings:
         if warning.severity == "high" or warning.kind in high_warning_kinds:
             level = "high"
-    if any(not m.auto_fixable for m in matches):
+    if any(m.approval_override for m in matches):
+        level = "high"
+        reasons.append("The complete rename plan includes flagged scope/ownership references; apply=True approves them.")
+    if any(m.edit_error for m in matches):
+        level = "high"
+        reasons.append("Conflicting replacements must be resolved before any edits can be written.")
+    if any(not m.auto_fixable and not m.edit_error for m in matches):
         if level == "low":
             level = "medium"
         reasons.append("Some references require manual review.")
@@ -5326,7 +5419,7 @@ def report_to_markdown(report: ImpactReport) -> str:
                 )
             )
     elif report.apply and report.errors:
-        lines.append("**No files were updated because a write failed.** See errors below.")
+        lines.append("**No files were updated because the plan or write failed.** See errors below.")
     elif report.apply and report.matches:
         lines.append(
             "**No files were updated.** {0} reference(s) require manual review; see the reasons below.".format(
@@ -5339,6 +5432,8 @@ def report_to_markdown(report: ImpactReport) -> str:
         lines.append(
             "**Dry run: no files were modified.** Review the proposed changes, then re-run with `apply=True`."
         )
+    if report.is_reviewed_rename:
+        lines.append("`apply=True` approves every rename in this preview, including flagged scope/ownership proposals.")
     lines.append("")
     if report.review_summary():
         lines.extend(["### Why references are blocked", "",
@@ -5371,6 +5466,8 @@ def report_to_markdown(report: ImpactReport) -> str:
         "manual_review",
         "warnings",
     ):
+        if report.is_reviewed_rename and key == "manual_review":
+            continue
         lines.append("| {0} | {1} |".format(key.replace("_", " ").title(), summary.get(key, 0)))
     lines.append("| Operations | {0} |".format(_md_cell(", ".join(op.describe() for op in report.operations))))
     lines.append("")
@@ -5414,8 +5511,8 @@ def report_to_markdown(report: ImpactReport) -> str:
     lines.append("## Line-level impact analysis")
     lines.append("")
     lines.append(
-        "`before` is the original source; `after` includes ALL planned automatic edits on that line. "
-        "The same preview is retained after apply. Manual-only lines remain unchanged. "
+        "`before` is the original source; `after` includes ALL selected edits on that line. "
+        "The same preview is retained after apply. "
         "`line_number` is the original file line (cell-local for .ipynb; see `cell`)."
     )
     lines.append("")
@@ -5430,7 +5527,7 @@ def report_to_markdown(report: ImpactReport) -> str:
             lines.append("| " + " | ".join(_md_cell(row[f]) for f in fields) + " |")
         if len(rows) > 1000:
             lines.append("\n{0} more lines in `impact_analysis.csv`.".format(len(rows) - 1000))
-        manual = [m for m in report.matches if not m.auto_fixable]
+        manual = [m for m in report.matches if not m.auto_fixable and not m.edit_error]
         if manual:
             lines.extend(["", "### References requiring review", ""])
             for match in manual[:500]:
@@ -5438,7 +5535,7 @@ def report_to_markdown(report: ImpactReport) -> str:
     lines.append("")
 
     if report.warnings:
-        lines.append("## Warnings / manual review")
+        lines.append("## Warnings")
         lines.append("")
         lines.append("| Severity | Location | Kind | Message |")
         lines.append("| --- | --- | --- | --- |")
@@ -5721,15 +5818,12 @@ def _print_summary(report: ImpactReport) -> None:
     print(line)
     print("SQL IMPACT ANALYSIS - {0}".format(report.table))
     print("Operations: {0}".format(", ".join(op.describe() for op in report.operations)))
-    print(
-        "Files scanned: {0} | impacted: {1} | references: {2} | auto-fixable: {3} | manual: {4}".format(
-            summary["files_scanned"],
-            summary["files_impacted"],
-            summary["references"],
-            summary["auto_fixable"],
-            summary["manual_review"],
-        )
+    counts = "Files scanned: {0} | impacted: {1} | references: {2} | planned renames/edits: {3}".format(
+        summary["files_scanned"], summary["files_impacted"], summary["references"], summary["auto_fixable"],
     )
+    if not report.is_reviewed_rename:
+        counts += " | manual: {0}".format(summary["manual_review"])
+    print(counts)
     print("Risk: {0}".format(report.risk_level.upper()))
     if report.applied:
         print(
@@ -5745,7 +5839,7 @@ def _print_summary(report: ImpactReport) -> None:
                 )
             )
     elif report.apply and report.errors:
-        print("NO FILES UPDATED: writing failed. See errors below.")
+        print("NO FILES UPDATED: plan/write failed. See errors below.")
     elif report.apply and report.matches:
         print("NO FILES UPDATED: {0} reference(s) are blocked; apply=true does not override their safety checks.".format(
             summary["manual_review"]
@@ -5753,9 +5847,11 @@ def _print_summary(report: ImpactReport) -> None:
     elif report.apply:
         print("NO CHANGES: no references matched (they may already have been renamed).")
     else:
-        print("DRY RUN: {0} automatic change(s) planned; {1} manual reference(s). Source files were not modified.".format(
-            summary["auto_fixable"], summary["manual_review"]
-        ))
+        print("DRY RUN: {0} change(s) planned. Source files were not modified.".format(summary["auto_fixable"]))
+        if report.is_reviewed_rename:
+            print("Review the FULL before/after preview; apply=true approves every proposed rename.")
+        elif summary["manual_review"]:
+            print("{0} reference(s) need manual review.".format(summary["manual_review"]))
     if summary["pending_auto_matches"] and report.apply:
         print("NOT APPLIED: {0} planned automatic edit(s); inspect write errors.".format(summary["pending_auto_matches"]))
     for row in report.review_summary():
@@ -5803,6 +5899,8 @@ def run_impact_analysis(
     backup_files: bool = True,
     verbose: bool = True,
     reports_needed: Any = False,
+    rename_policy: str = "reviewed",
+    reviewed_plan: Optional[ImpactReport] = None,
 ) -> ImpactReport:
     """Analyze a repository, optionally apply rename edits, and generate scripts.
 
@@ -5821,8 +5919,16 @@ def run_impact_analysis(
         Dict or list of dicts. Supported kinds: rename_table, add_column,
         drop_column, rename_column. See module docstring.
     apply:
-        False (default) for a dry run. True writes auto-fixable code changes
-        after backing up every modified file.
+        False (default) previews the complete rename plan. True approves and
+        writes every proposed rename after backing up every modified file.
+    rename_policy:
+        "reviewed" (default) includes all detected rename proposals, even those
+        with unresolved scope/ownership. Review their full before/after preview.
+        "conservative" retains the earlier automatic-only behavior.
+    reviewed_plan:
+        Optional previous dry-run ImpactReport. Apply its exact edits without
+        rescanning. Changed settings, files, code version or plan content fail
+        clearly; rerun apply=False to refresh the preview.
     output_dir:
         Used only when reports_needed=True. Relative paths such as docs/reports
         are resolved against repo_path. Otherwise ignored, never created.
@@ -5841,6 +5947,9 @@ def run_impact_analysis(
     backup_files = _as_bool(backup_files, True)
     strict_short_names = _as_bool(strict_short_names, False)
     scan_all_files_for_columns = _as_bool(scan_all_files_for_columns, False)
+    rename_policy = str(rename_policy).strip().lower()
+    if rename_policy not in ("reviewed", "conservative"):
+        raise ValueError("rename_policy must be 'reviewed' or 'conservative'.")
     if isinstance(operations, str):
         operations = json.loads(operations.lstrip("\ufeff"))
     if isinstance(include_extensions, str):
@@ -5849,7 +5958,7 @@ def run_impact_analysis(
         ]
     if isinstance(exclude_dirs, str):
         exclude_dirs = [part.strip() for part in exclude_dirs.split(",") if part.strip()]
-    ops = normalize_operations(operations)
+    ops = normalize_operations(copy.deepcopy(operations))
     repo_root = normalize_path(repo_path)
     if not os.path.exists(repo_root):
         raise FileNotFoundError("Repository path not found: {0}".format(repo_path))
@@ -5905,6 +6014,30 @@ def run_impact_analysis(
         # Use fully qualified names in generated SQL when context is available.
         rename_table_op.new_name = new_target.full_name
 
+    request_signature = sha256_text(json.dumps({
+        "repo_path": os.path.normcase(repo_root),
+        "target": target.parts, "scan_target": scan_target.parts,
+        "operations": [op.to_dict() for op in ops],
+        "new_table_parts": code_new_table_parts,
+        "include_extensions": sorted(include_extensions),
+        "exclude_dirs": sorted(exclude_dirs),
+        "max_file_size": int(max_file_size),
+        "strict_short_names": strict_short_names,
+        "scan_all_files_for_columns": scan_all_files_for_columns,
+        "rename_policy": rename_policy,
+    }, sort_keys=True))
+    if reviewed_plan is not None:
+        if not apply or reviewed_plan.apply or reviewed_plan.applied:
+            raise ValueError("reviewed_plan must be an unapplied dry run, used with apply=True.")
+        if getattr(reviewed_plan, "tool_version", None) != __version__:
+            raise ValueError("Analyzer version changed since preview; rerun apply=false.")
+        if getattr(reviewed_plan, "request_signature", "") != request_signature:
+            raise ValueError("Rename settings changed since preview; rerun apply=false before applying.")
+        if not reviewed_plan.plan_id or _rename_plan_id(reviewed_plan) != reviewed_plan.plan_id:
+            raise ValueError("The preview plan was modified; rerun apply=false before applying.")
+        if reviewed_plan.errors:
+            raise ValueError("The preview contains errors; fix them and rerun apply=false.")
+
     out = ""
     if reports_needed:
         if output_dir:
@@ -5919,75 +6052,95 @@ def run_impact_analysis(
         _write_text_file(os.path.join(out, ".sql_impact_generated.json"), json.dumps({
             "generated_by": "dbx_sql_agent", "version": __version__,
         }))
-    report = ImpactReport(
-        repo_path=repo_root,
-        table=target.full_name,
-        operations=ops,
-        apply=apply,
-        generated_at=now_utc(),
-        output_dir=out,
-        reports_needed=reports_needed,
-    )
-
-    metadata = load_table_metadata(target, session, full_name=target.full_name)
-    report.metadata = metadata
-    lineage: Dict[str, Any] = {}
-    if include_lineage:
-        lineage = collect_lineage(
-            target,
-            session,
-            lookback_days=int(lookback_days),
-            include_query_history=include_query_history,
-            max_depth=int(max_depth),
-        )
+    if reviewed_plan is not None:
+        # Preserve the reviewed edits AND the original before/after snapshots.
+        # Module reloads in the notebook can change class identity, so use the
+        # report's data rather than an isinstance check.
+        report = copy.deepcopy(reviewed_plan)
+        report.apply = True
+        report.generated_at = now_utc()
+        report.output_dir = out
+        report.reports_needed = reports_needed
+        report.scripts = {}
+        report.artifacts = {}
+        metadata, lineage = report.metadata, report.lineage
     else:
-        lineage = {"available": False, "skipped": True, "errors": []}
-    report.lineage = lineage
+        report = ImpactReport(
+            repo_path=repo_root,
+            table=target.full_name,
+            operations=ops,
+            apply=apply,
+            generated_at=now_utc(),
+            output_dir=out,
+            reports_needed=reports_needed,
+            rename_policy=rename_policy,
+            request_signature=request_signature,
+        )
 
-    exclude = list(exclude_dirs)
-    output_base = os.path.basename(os.path.normpath(out)) if out else ""
-    if output_base and output_base not in exclude:
-        exclude.append(output_base)
-    config = ScanConfig(
-        include_extensions=tuple(include_extensions),
-        exclude_dirs=tuple(exclude),
-        max_file_size=int(max_file_size),
-        strict_short_names=bool(strict_short_names),
-        scan_all_files_for_columns=bool(scan_all_files_for_columns),
-    )
-    scan = scan_repository(
-        repo_root,
-        scan_target,
-        ops,
-        config=config,
-        metadata=metadata,
-        new_table_parts=code_new_table_parts,
-        schema_lookup=(lambda parts: session.table(sql_name(parts)).columns) if session is not None else None,
-    )
-    report.files_scanned = len(scan.loaded_files)
-    report.matches = scan.matches
-    report.warnings = scan.warnings
-    if len(scan_target.parts) == 1:
-        report.warnings.append(WarningItem(
-            path=repo_root, rel_path="", unit_id=None, line=None,
-            severity="medium", kind="table_name_scope",
-            message=(
-                "Table-name-only scan includes matching table names across catalog/schema qualifiers. "
-                "Runtime job parameters are not resolved. Generated SQL targets {0}; review its "
-                "qualification or supply a fully qualified table/defaults before deployment."
-            ).format(target.full_name),
-        ))
-    report.errors.extend(scan.errors)
-    report.file_changes = build_file_changes(scan, ops)
-    loaded_rel_paths = {lf.rel_path for lf in scan.loaded_files}
-    impacted = {m.rel_path for m in scan.matches}
-    impacted.update(
-        w.rel_path for w in scan.warnings if w.rel_path in loaded_rel_paths
-    )
-    report.files_impacted = len(impacted)
-    report.risk_level, report.risk_reasons = assess_risk(
-        ops, metadata, scan.matches, scan.warnings, lineage
-    )
+        metadata = load_table_metadata(target, session, full_name=target.full_name)
+        report.metadata = metadata
+        if include_lineage:
+            lineage = collect_lineage(
+                target,
+                session,
+                lookback_days=int(lookback_days),
+                include_query_history=include_query_history,
+                max_depth=int(max_depth),
+            )
+        else:
+            lineage = {"available": False, "skipped": True, "errors": []}
+        report.lineage = lineage
+
+        exclude = list(exclude_dirs)
+        output_base = os.path.basename(os.path.normpath(out)) if out else ""
+        if output_base and output_base not in exclude:
+            exclude.append(output_base)
+        config = ScanConfig(
+            include_extensions=tuple(include_extensions),
+            exclude_dirs=tuple(exclude),
+            max_file_size=int(max_file_size),
+            strict_short_names=bool(strict_short_names),
+            scan_all_files_for_columns=bool(scan_all_files_for_columns),
+        )
+        scan = scan_repository(
+            repo_root,
+            scan_target,
+            ops,
+            config=config,
+            metadata=metadata,
+            new_table_parts=code_new_table_parts,
+            schema_lookup=(lambda parts: session.table(sql_name(parts)).columns) if session is not None else None,
+        )
+        if rename_policy == "reviewed":
+            _include_reviewed_renames(scan)
+        report.files_scanned = len(scan.loaded_files)
+        report.matches = scan.matches
+        report.warnings = scan.warnings
+        if len(scan_target.parts) == 1:
+            report.warnings.append(WarningItem(
+                path=repo_root, rel_path="", unit_id=None, line=None,
+                severity="medium", kind="table_name_scope",
+                message=(
+                    "Table-name-only scan includes matching table names across catalog/schema qualifiers. "
+                    "Runtime job parameters are not resolved. Generated SQL targets {0}; review its "
+                    "qualification or supply a fully qualified table/defaults before deployment."
+                ).format(target.full_name),
+            ))
+        report.errors.extend(scan.errors)
+        report.errors.extend(
+            "{0}: {1}".format(m.location, m.edit_error) for m in scan.matches if m.edit_error
+        )
+        report.file_changes = build_file_changes(scan, ops)
+        loaded_rel_paths = {lf.rel_path for lf in scan.loaded_files}
+        impacted = {m.rel_path for m in scan.matches}
+        impacted.update(
+            w.rel_path for w in scan.warnings if w.rel_path in loaded_rel_paths
+        )
+        report.files_impacted = len(impacted)
+        report.risk_level, report.risk_reasons = assess_risk(
+            ops, metadata, scan.matches, scan.warnings, lineage
+        )
+        report.plan_id = _rename_plan_id(report)
 
     if reports_needed:
         try:
@@ -6000,7 +6153,9 @@ def run_impact_analysis(
             if verbose:
                 traceback.print_exc()
 
-    if apply:
+    if apply and (rename_policy == "reviewed" or reviewed_plan is not None) and not report.errors:
+        report.errors.extend(_preflight_reviewed_files(report.file_changes))
+    if apply and not report.errors:
         changed_files, changed_matches, write_errors, backup_root, restore_script = apply_file_changes(
             report.file_changes,
             repo_root,
@@ -6062,7 +6217,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--ops-json",
         help="Path to a JSON file or an inline JSON list of operation objects.",
     )
-    parser.add_argument("--apply", action="store_true", help="Write auto-fixable code changes")
+    parser.add_argument("--apply", action="store_true", help="Approve and write all proposed renames")
+    parser.add_argument(
+        "--rename-policy", choices=["reviewed", "conservative"], default="reviewed",
+        help="reviewed: include every rename proposal (default); conservative: automatic-only",
+    )
     parser.add_argument("--output-dir", help="Report/script output directory")
     parser.add_argument("--reports-needed", action="store_true", help="Generate report/SQL files (off by default)")
     parser.add_argument("--no-lineage", action="store_true", help="Skip Unity Catalog lineage")
@@ -6148,6 +6307,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             backup_files=not args.no_backup,
             verbose=not (args.quiet or args.json),
             reports_needed=args.reports_needed,
+            rename_policy=args.rename_policy,
         )
         if args.print_report and not args.json:
             print(report.to_markdown())
@@ -6155,12 +6315,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(json.dumps(report.to_dict(), indent=2, default=str))
         if report.errors:
             return 2
-        if args.apply and report.matches and not report.summary()["auto_fixable"] and any(
+        if args.apply and args.rename_policy == "conservative" and report.matches and not report.summary()["auto_fixable"] and any(
             op.kind.startswith("rename_") for op in report.operations
         ):
-            print("No rename was applied. See review_reason/action; apply=true cannot force ambiguous changes.", file=sys.stderr)
+            print("No rename was applied under the conservative policy. See review_reason/action.", file=sys.stderr)
             return 3
-        if args.fail_on_manual and any(not m.auto_fixable for m in report.matches):
+        if args.fail_on_manual and report.summary()["manual_review"]:
             return 3
         if args.fail_on_risk and risk_meets_threshold(report.risk_level, args.fail_on_risk):
             print(

@@ -2,7 +2,7 @@
 
 **DBX SQL Agent** is a single-file Python tool for planning a Databricks table schema
 change. It scans a repository for references it can resolve to a table or column, shows
-the exact lines that would change, optionally rewrites safe table/column renames, and
+the exact lines that would change, applies the reviewed table/column rename plan, and
 can optionally generate a migration runbook (backup, ALTER, rebuild fallback,
 validation, rollback, grants).
 
@@ -22,8 +22,7 @@ and Unity Catalog lineage.
    `toTable`, `writeTo`, `DeltaTable.forName`, and similar APIs.
 3. Finds column references in SQL, DataFrame string literals, attribute access, DDL,
    partitioning/clustering clauses, and config values.
-4. Reports file, line, before/after text, confidence, and whether the change can be
-   applied automatically.
+4. Reports file, line, before/after text, confidence, and scope/ownership advisories.
 5. Flags risky patterns: `SELECT *`, positional `INSERT ... VALUES`,
    `INSERT ... SELECT *`, `MERGE ... UPDATE SET *`, streaming writes, dynamic table
    names, partition/clustering columns, missing column mapping, and stale DDL.
@@ -35,7 +34,14 @@ and Unity Catalog lineage.
 ## Safety model
 
 * **Dry run by default.** Source files are not modified unless `apply=True` / `--apply`
-  is passed. Live SQL is never run.
+   is passed. Live SQL is never run.
+* **Preview, then approve all renames.** `apply=False` shows the **complete** rename
+  plan, including references previously marked manual. `apply=True` approves and
+  writes every proposed rename; it does not ask for a second manual review.
+  Check the full `after` values: unknown join ownership, short names, comments,
+  and detected other-source columns are included if they appear in this plan.
+  This is approval of the displayed edits, not proof that every reference belongs
+  to the target and not unrestricted text replacement across the repo.
 * **Reports off by default.** No report folder, docs, or SQL scripts are created unless
   `reports_needed=True` / `--reports-needed` is selected. `output_dir` is ignored when off.
 * **Backups before writes.** Every modified file is backed up and a `restore_code.py`
@@ -44,21 +50,25 @@ and Unity Catalog lineage.
   before cluster termination if needed. With reports on, backups are inside the chosen
   output directory, in a unique `code_backup/<run>/` folder.
 * **Atomic writes.** Files are written through a temporary file and renamed.
-* **Concurrent-change check.** Before writing, the analyzer re-reads the file and
-  refuses to overwrite it if it changed after the scan.
+* **Exact-plan and concurrent-change checks.** The notebook retains its last dry run
+  in memory and applies those exact edits, even across module reloads. Changed rename
+  settings, analyzer version, or source files require a fresh preview. All planned
+  files are checked before any write; each file is checked again immediately before
+  its write. A race or I/O failure during writing is reported as an error/partial
+  update, never disguised as manual review.
 * **Renames only are auto-edited.** Table renames, column renames, and exact config
   value references can be rewritten. Add-column changes are additive and are only
   reported. Drop-column code edits are intentionally manual because the correct query
   rewrite depends on business semantics.
-* **Conservative matching.** A bare reference such as `orders` against a fully qualified
-  target stays manual unless explicit `USE CATALOG` / `USE SCHEMA` statements resolve
-  it. A deliberately table-name-only target searches matching table names across
-  qualifiers; review its scope carefully. `strict_short_names=True` also keeps unresolved
-  template qualifiers manual.
+* **Optional conservative policy.** The default `rename_policy="reviewed"` includes
+  every detected rename proposal. Python/CLI callers can opt into
+  `rename_policy="conservative"` / `--rename-policy conservative` for the earlier
+  automatic-only behavior. In that policy, ambiguous ownership, unresolved short
+  names, and strict template qualifiers still require manual review.
 * **No silent guessing.** If live metadata is unavailable, the scripts contain explicit
   TODOs rather than a fabricated schema.
 
-Always review the generated report and scripts. The tool is a careful assistant, not a
+Always review the preview and any generated scripts. The tool is a careful assistant, not a
 replacement for a change-review process.
 
 ## Installation
@@ -89,7 +99,8 @@ python sql_impact_analyzer.py \
   --new-column order_amount
 ```
 
-Add `--apply` to write the safe code changes:
+After reviewing the complete preview, add `--apply` to approve and write all proposed
+renames (no further manual-review gate):
 
 ```bash
 python sql_impact_analyzer.py \
@@ -111,6 +122,10 @@ dbx-sql-agent --repo-path ./my-repo --table main.sales.orders \
 
 Without `--reports-needed`, use `--print-report` or `--json` to inspect the preview
 in the terminal without creating documentation files.
+
+Separate CLI invocations scan the current files; use unchanged settings/code between
+preview and apply. For exact in-memory plan reuse, use the notebook driver or pass the
+previous Python `ImpactReport` as `reviewed_plan`.
 
 Rename a table:
 
@@ -165,7 +180,8 @@ Useful flags:
 
 | Flag | Purpose |
 | --- | --- |
-| `--apply` | Write auto-fixable changes after backing up files. |
+| `--apply` | Approve and write every proposed rename after backing up files. |
+| `--rename-policy {reviewed,conservative}` | Full rename plan by default; opt into the earlier automatic-only policy if needed. |
 | `--reports-needed` | Opt in to report and SQL-script files (off by default). |
 | `--output-dir PATH` | Used only with reports enabled. Relative paths, e.g. `docs/reports`, are relative to the scanned repo. |
 | `--default-catalog` | Catalog used when `--table` is short. |
@@ -174,7 +190,7 @@ Useful flags:
 | `--include-query-history` | Also query `system.query.history`. |
 | `--lookback-days N` | Lineage lookback window (default 30). |
 | `--max-depth N` | Max transitive downstream lineage depth (default 3). |
-| `--strict-short-names` | Never auto-edit short table references. |
+| `--strict-short-names` | Flag unresolved short/template qualifiers; blocks their edits only with the conservative policy. |
 | `--scan-all-files` | Scan columns in every file, not only files that reference the table. |
 | `--fail-on-manual` | Exit with code 3 if any reference still needs manual review. |
 | `--fail-on-risk {low,medium,high}` | Exit with code 3 when risk is at least this threshold. |
@@ -206,6 +222,15 @@ report = run_impact_analysis(
 print(report.to_markdown())
 # Or use the ready-made notebook driver for a native Databricks results table.
 rows = report.impact_rows()
+
+# After reviewing ALL before/after rows:
+applied = run_impact_analysis(
+    repo_path=report.repo_path,
+    table="main.sales.orders",
+    operations=[{"kind": "rename_column", "column": "amount", "new_column": "order_amount"}],
+    apply=True,
+    reviewed_plan=report,  # exact preview; no rescan or second review gate
+)
 ```
 
 When an active Spark session exists, the analyzer uses it automatically for table
@@ -221,6 +246,11 @@ The analysis cell rereads widget values and reloads `sql_impact_analyzer.py` on
 **every run**. After switching `apply=false` to `apply=true`, rerunning that cell
 uses the new value rather than a stale variable. The loaded version/path and
 effective `apply`, `reports_needed`, and strict-mode settings are printed.
+The notebook caches the latest dry-run plan in memory. Toggle `apply=true` and rerun
+the analysis cell (then the results cells): it applies **all proposed renames** from
+that preview. Applied rename results have `status=applied`, not `manual_review`.
+Changed rename parameters/files require a fresh `apply=false` preview. A new notebook
+session has no cached plan; `apply=true` then scans and approves the current proposals.
 
 ### Workspace layout
 
@@ -335,31 +365,38 @@ For Python callers, use `report.impact_rows()`.
 | /Workspace/my-repo/orders.sql | orders.sql | SELECT amount, amount * 2 FROM {cat}.{schema}.orders; | SELECT order_amount, order_amount * 2 FROM {cat}.{schema}.orders; | 12 |
 
 * `before` is retained from the original scan, even after a successful apply.
-* `after` is the **full planned line**, combining all automatic edits on that line.
-  Manual-only tokens remain unchanged; it never pretends that manual fixes were applied.
-* `status` is `planned`, `applied`, `manual_review`, or `not_applied` (write failed),
-  with `_with_manual_review` when a line has both automatic and manual references.
-  `after` is still a plan if a write failed; check status/errors, not just the preview.
-* `review_reason` and `action` explain why a reference cannot be changed. Summary
-  `pending_auto_matches` counts planned automatic changes separately from
-  `manual_review`; a dry run is **not** automatically manual review.
+* `after` is the **full planned line**, combining all proposed rename edits on that
+  line, including previously flagged tokens. Preview/apply use the same edit policy.
+* Rename `status` is `planned`, `applied`, `not_applied` (a failed/stale write), or
+  `conflict` (contradictory edits). `after` remains a plan if a write failed; check
+  status/errors, not just the preview.
+* Full reviewed renames have `manual_review=false`, empty `review_reason`/`action`,
+  and no second review gate. The notebook omits these compatibility columns for
+  reviewed rename results. `note` shows scope advisories during preview and approval
+  after apply; original detector notes remain available in match JSON for auditing.
+* `manual_review` statuses/reasons are retained for add/drop remediation and the
+  optional conservative policy. `pending_auto_matches` counts selected edits not
+  yet written; a failed write is an error, not a manual-review item.
 * `.py`/`.sql` line numbers refer to the original file. `.ipynb` line numbers are
   cell-local, distinguished by the `cell` column.
 * No HTML renderer or HTML report is included. Use Markdown, CSV, JSON or the native
   Databricks table instead.
 
-### Smarter automatic renames
+### Scope detection and rename approval
 
-Automatic editing now handles more **provable** cases, without a force-replace switch:
+The detector recognizes the following. In the default reviewed policy it provides
+confidence/advisories, not a second approval gate. The optional conservative policy
+edits only provable cases:
 
 * `{outcatalog}.{schema}.hospital_encounter`, `${catalog}.${schema}.table`, and simple
   `{{ catalog }}.{{ schema }}.table` qualifiers. Parameters are preserved, never replaced
   by hard-coded environment names. Job values are not evaluated or inferred.
 * Destination INSERT column lists, unqualified MERGE/UPDATE assignment targets, and
-  SELECT columns from a single source are resolved separately. A destination rename
-  does **not** rename an unrelated source's same-named column.
+  SELECT columns from a single source are resolved separately. Other-source candidates
+  are flagged in the full preview and included when approved; the conservative policy
+  leaves them unchanged.
 * Target aliases, simple single-source passthrough CTEs and derived tables. Explicit
-  output aliases remain stable; complex/ambiguous derived columns stay manual.
+  output aliases remain stable; ambiguous detected references receive scope advisories.
 * Python DataFrame copies/chains, multiline selectors, attributes (`df.amount`),
   subscripts (`df["amount"]`), common column expressions/aggregates, and simple table
   string constants/f-strings. Reassignments and notebook cell order are respected.
@@ -368,40 +405,38 @@ Automatic editing now handles more **provable** cases, without a force-replace s
   all other source schemas exclude the column. Complete repository `CREATE TABLE`
   declarations or cached read-only Spark metadata provide this proof. Conflicting
   declarations, later ALTERs, unavailable schemas, and columns present on multiple
-  sources remain manual. Repository declarations must match the schemas used by the
+  sources cannot prove ownership. In reviewed mode these candidates are still
+  included in the full preview; only conservative mode leaves them manual.
+  Repository declarations must match the schemas used by the
   jobs; declaration-based edits are marked medium-confidence and warned about.
   No job code is executed to discover parameter values.
 
 Keep `strict_short_names=false` for normal template matching. Strict mode deliberately
-leaves unresolved qualifiers manual. Add/drop column query rewrites remain manual:
+flags unresolved qualifiers; it only blocks edits with the conservative policy.
+Add/drop column query rewrites remain manual:
 choosing a replacement expression or removing a business calculation is not a safe rename.
 
-### If everything says manual review
+### Upgrading from manual-review-only rename results
 
-`apply=true` applies **eligible** renames; it is not a force-replace switch.
+Version **1.6.0** changes the default workflow to:
 
-1. Check the printed analyzer version/path. Replace both `.py` files and run setup
-   once after pulling a new version; subsequent analysis-cell runs reload the library.
-2. Check the printed current `apply` value. The new driver rereads it on each run.
-3. For `{catalog}.{schema}.table` matching, use `strict_short_names=false`. A previous
-   strict widget selection persists until changed and intentionally blocks unresolved
-   qualifiers.
-4. To replace a column, choose `operation=rename_column` and supply `new_column`.
-   `drop_column` is not a rename and does not automatically rewrite queries.
-5. Check the grouped `review_summary()` or `review_reason`/`action` columns. Unknown
-   join ownership needs a target alias/schema proof; unrelated source columns should
-   not be renamed just because their names match.
+1. Replace **both `.py` files** and run setup once. Verify the printed version/path.
+2. Run `apply=false` and review the **full** `before`/`after` table.
+3. Switch to `apply=true`: all proposed renames are written, including those the old
+   version labeled manual. No extra widget or approval flag is needed.
+4. If a source file/rename parameter changes, rerun `apply=false` before approving.
 
-An apply request with matched rename references but **zero eligible edits** now
-fails the notebook/CLI rather than looking like a successful update. CLI returns
-`3` for blocked renames and `2` for analysis/write errors.
+Use `operation=rename_column` plus `new_column` for replacement. `drop_column` still
+does not invent a query rewrite. Conflicting edits and actual read/write errors fail
+explicitly instead of silently skipping references. CLI returns `2` for these errors;
+`3` remains for configured risk/manual gates or blocked conservative renames.
 
 ## Supported operations
 
 | Kind | Auto code edits | Notes |
 | --- | --- | --- |
 | `rename_table` | Yes, for table references | Updates SQL, DataFrame/API strings, notebooks, and config values. |
-| `rename_column` | Yes, for columns resolved to the target | Handles target-derived aliases/receivers; unrelated sources and ambiguous multi-table columns stay manual. |
+| `rename_column` | Yes, every proposed rename after approval | Full preview includes flagged/ambiguous candidates; conservative policy is available separately. |
 | `add_column` | No | Reports wildcard/positional writers; generates `ALTER TABLE ... ADD COLUMNS`. |
 | `drop_column` | No | Reports every reference and generates the ALTER/rebuild; code edits are manual. |
 
@@ -430,8 +465,9 @@ Only the fields relevant to the chosen `kind` are used.
 * The notebook driver's `fail_on_risk` widget raises an error to fail a job when risk
   meets the chosen threshold.
 * `--json` prints the full machine-readable report for downstream tooling.
-* Blocked apply requests fail even without a risk gate; a dry-run preview with
-  eligible changes is not considered a blocked apply.
+* Default reviewed renames do not fail a manual-review gate. Configured risk gates
+  remain independent. I/O errors, changed reviewed files, or conflicting edits are
+  real failures, not manual-review items.
 
 ## What is detected
 
@@ -501,7 +537,7 @@ adding safe execution.
 | Constant propagation (`TBL = "..."; spark.table(TBL)`) | Yes | Simple same-scope Python string constants + DataFrame tracking |
 | Job/file mapping (`databricks.yml` -> jobs) | Yes | Scans `databricks.yml` for table refs; no job rollup yet |
 | Safe code edits | No | Yes: rename table/column, backup + restore, atomic write, concurrency check |
-| Auto edit safety | N/A | conservative: ambiguous short names, comments, and unrelated source aliases stay manual |
+| Rename approval | N/A | full before/after preview, then apply all; optional conservative automatic-only policy |
 | Drop-column remediation | reports | reports; code edits intentionally manual |
 | Generated SQL runbook | No | `00`–`06` + rollback + rebuild + grants + lineage |
 | Delta column-mapping / rebuild fallback | detection | generates in-place vs rebuild + `DEEP CLONE` backup |
@@ -528,8 +564,13 @@ independent. Both projects are MIT licensed.
   scanned code are preserved and only the table identifier is renamed; review anyway.
 * Python DataFrame provenance is tracked in source order within function/module
   scopes and notebook cells. Joins, branch-dependent assignments, helper return values,
-  imported variables, and explicit output-contract changes may be unresolved and stay
-  manual. Scala/R do not have equivalent AST-based DataFrame provenance.
+  imported variables, and explicit output-contract changes may be unresolved.
+  Review these candidates carefully: default apply approves them when included in the
+  preview. Scala/R do not have equivalent AST-based DataFrame provenance.
+* "All" means every proposed rename, not every textual occurrence or every live
+  lineage dependency. Literal data, stable output aliases, unrelated SQL statements,
+  and files with no detected proposal are not blindly rewritten. New files discovered
+  after a cached preview require a new preview to be included.
 * SQL dialect coverage is focused on Spark SQL / Databricks SQL. Other dialects may
   produce false positives or misses.
 * The rebuild script cannot reconstruct generated columns, check constraints, row
@@ -560,6 +601,9 @@ concurrent-change refusal, and the absence of HTML output.
 It also checks no-file report-off runs, current-widget reads, module reloads,
 per-reason diagnostics, schema-proven join updates, and a 70-reference/36-file
 apply/restore regression fixture.
+Reviewed-mode tests also apply all 70 previously manual references **without peer
+schemas**, verify exact preview reuse across notebook module reloads, and reject
+stale/modified plans before writing.
 
 The example repository under `examples/repo` contains SQL, a notebook, a Databricks
 Python file, a config file, and deliberately unrelated lookalike names.

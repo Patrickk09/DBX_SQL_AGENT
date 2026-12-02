@@ -9,13 +9,18 @@
 # MAGIC 2. Set `repo_path` to the Repo or Workspace folder you want to scan.
 # MAGIC 3. Fill in the remaining widgets and run once with **apply = false**.
 # MAGIC 4. Review the report. Re-run with **apply = true** only when the proposed
-# MAGIC    changes look correct.
+# MAGIC    changes look correct. This approves **every proposed rename**, including
+# MAGIC    references whose table/column ownership could not be proven automatically.
+# MAGIC    There is no second manual-review gate for renames.
 # MAGIC 5. Optional: set **reports_needed = true** to generate report/SQL files.
 # MAGIC    Set `output_dir` to `docs/reports` or another report folder.
 # MAGIC    Review the migration runbook before running any SQL.
 # MAGIC
 # MAGIC After changing apply, rerun the analysis cell: it rereads the current
 # MAGIC widgets and reloads the analyzer, rather than using stale values/code.
+# MAGIC The last dry-run plan is retained in memory: applying uses those exact edits.
+# MAGIC Changed rename settings/files require a new preview. In a fresh session,
+# MAGIC apply=true builds and approves the current plan; preview first whenever possible.
 # MAGIC With reports off, code safety backups are kept outside the source repo
 # MAGIC on temporary driver storage; the printed path can be copied to durable storage.
 # MAGIC
@@ -140,8 +145,8 @@ def _load_analyzer(tool_path, repo_path):
         raise ImportError(
             "Put sql_impact_analyzer.py in {0!r}, or set tool_path to its folder. {1}".format(import_root, exc)
         ) from exc
-    if not hasattr(module.ImpactReport, "review_summary"):
-        raise ImportError("The analyzer is too old. Replace BOTH .py files with version 1.5.0 or newer.")
+    if not hasattr(module.ImpactReport, "request_signature"):
+        raise ImportError("The analyzer is too old. Replace BOTH .py files with version 1.6.0 or newer.")
     return module
 
 # COMMAND ----------
@@ -154,7 +159,14 @@ apply_changes = request["apply"]
 print("Analyzer", analyzer.__version__, "from", analyzer.__file__)
 print("Current apply =", apply_changes, "| reports_needed =", request["reports_needed"],
       "| strict_short_names =", request["strict_short_names"])
-report = analyzer.run_impact_analysis(**request, spark=spark, verbose=True)
+preview_plan = globals().get("_rename_preview_plan") if apply_changes else None
+report = analyzer.run_impact_analysis(
+    **request, spark=spark, verbose=True, reviewed_plan=preview_plan,
+)
+if not apply_changes:
+    _rename_preview_plan = report
+elif not report.errors:
+    _rename_preview_plan = None
 
 # COMMAND ----------
 
@@ -170,21 +182,24 @@ except NameError:
     native_display = None
 if rows and callable(native_display):
     # Native Databricks results table, not a generated HTML report.
-    native_display(spark.createDataFrame(
-        rows,
-        schema=(
-            "file_path string, file_name string, before string, after string, "
-            "line_number int, cell string, table string, status string, "
-            "applied boolean, manual_review boolean, review_reason string, action string, note string"
-        ),
-    ))
+    result_schema = (
+        "file_path string, file_name string, before string, after string, "
+        "line_number int, cell string, table string, status string, applied boolean, "
+    )
+    if not report.is_reviewed_rename:
+        result_schema += "manual_review boolean, review_reason string, action string, "
+    native_display(spark.createDataFrame(rows, schema=result_schema + "note string"))
 else:
     print(report.to_markdown())
 
 # COMMAND ----------
 
 summary = report.summary()
-print(json.dumps(summary, indent=2, default=str))
+visible_summary = dict(summary)
+if report.is_reviewed_rename:
+    visible_summary.pop("manual_review", None)
+    visible_summary.pop("manual_review_reasons", None)
+print(json.dumps(visible_summary, indent=2, default=str))
 
 if report.applied:
     print(
@@ -200,8 +215,7 @@ if report.applied:
             )
         )
 elif apply_changes:
-    print("Files updated:", report.applied_files, "| manual:", summary["manual_review"],
-          "| automatic edits not applied:", summary["pending_auto_matches"])
+    print("Files updated:", report.applied_files, "| planned edits not applied:", summary["pending_auto_matches"])
 else:
     print("DRY RUN: no files were modified. Review the report, then set apply = true.")
 
@@ -222,10 +236,10 @@ if report.artifacts.get("dot"):
 
 if report.errors:
     raise RuntimeError("Analysis/write errors: " + "; ".join(report.errors))
-if apply_changes and report.matches and not report.summary()["auto_fixable"] and any(
+if apply_changes and report.rename_policy == "conservative" and report.matches and not summary["auto_fixable"] and any(
     op.kind.startswith("rename_") for op in report.operations
 ):
-    raise RuntimeError("No rename was applied. See review_reason/action above; apply=true cannot force ambiguous changes.")
+    raise RuntimeError("No rename was applied under the conservative policy. See review_reason/action above.")
 if fail_on_risk and analyzer.risk_meets_threshold(report.risk_level, fail_on_risk):
     raise RuntimeError(
         "fail_on_risk: risk level {0} meets threshold {1}".format(

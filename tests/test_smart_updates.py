@@ -18,6 +18,7 @@ def analyze(tmp_path, source, *, table="main.sales.orders", apply=False, filenam
     report = sia.run_impact_analysis(
         str(repo), table, operations or RENAME, apply=apply, include_lineage=False,
         reports_needed=kwargs.pop("reports_needed", True),
+        rename_policy=kwargs.pop("rename_policy", "conservative"),
         output_dir=str(tmp_path / ("applied" if apply else "dry")),
         verbose=False, **kwargs,
     )

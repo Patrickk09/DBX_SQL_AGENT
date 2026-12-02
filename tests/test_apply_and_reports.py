@@ -25,6 +25,7 @@ def repo_with_query(tmp_path, sql="SELECT amount FROM {cat}.{schema}.orders;"):
 def run(repo, **kwargs):
     return sia.run_impact_analysis(
         str(repo), "main.sales.orders", RENAME,
+        rename_policy=kwargs.pop("rename_policy", "conservative"),
         include_lineage=False, verbose=False, **kwargs,
     )
 
@@ -194,7 +195,7 @@ def test_driver_reloads_updated_library_instead_of_using_the_cached_module(tmp_p
     stub.mkdir()
     module_file = stub / "sql_impact_analyzer.py"
     module_file.write_text(
-        '__version__ = "cached"\nclass ImpactReport:\n    def review_summary(self): return []\n',
+        '__version__ = "cached"\nclass ImpactReport:\n    request_signature = ""\n',
         encoding="utf-8",
     )
     functions = driver_functions()
@@ -204,7 +205,7 @@ def test_driver_reloads_updated_library_instead_of_using_the_cached_module(tmp_p
         old = importlib.import_module("sql_impact_analyzer")
         assert old.__version__ == "cached"
         module_file.write_text(
-            '__version__ = "fresh-updated-version"\nclass ImpactReport:\n    def review_summary(self): return []\n',
+            '__version__ = "fresh-updated-version"\nclass ImpactReport:\n    request_signature = ""\n',
             encoding="utf-8",
         )
         fresh = functions["_load_analyzer"](str(stub), str(tmp_path))
@@ -352,7 +353,7 @@ def test_cli_blocked_apply_fails_instead_of_reporting_success(tmp_path, capsys):
     result = sia.main([
         "--repo-path", str(repo), "--table", "main.sales.orders",
         "--operation", "rename_column", "--column", "amount", "--new-column", "order_amount",
-        "--apply", "--strict-short-names", "--no-lineage", "--quiet",
+        "--apply", "--strict-short-names", "--no-lineage", "--quiet", "--rename-policy", "conservative",
     ])
     assert result == 3
     assert "No rename was applied" in capsys.readouterr().err
